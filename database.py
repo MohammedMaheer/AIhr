@@ -1835,13 +1835,13 @@ class DatabaseManager:
             cursor.execute(sql, params)
             return cursor.fetchall()
 
-    def get_email_template(self, template_id, company_id):
+    def get_email_template(self, template_id, company_id, *, allow_shared=False):
         self.ensure_integrations_tables()
         with self.get_cursor() as (cursor, conn):
             cursor.execute("""
                 SELECT * FROM email_templates
-                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND %s IS NULL))
-            """, (template_id, company_id, company_id))
+                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND (%s OR %s IS NULL)))
+            """, (template_id, company_id, allow_shared, company_id))
             return cursor.fetchone()
 
     def delete_email_template(self, template_id, company_id):

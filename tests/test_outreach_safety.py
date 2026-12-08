@@ -94,6 +94,33 @@ def test_invalid_or_unsafe_invitation_template_is_rejected_before_calendar_creat
     sender.assert_not_called()
 
 
+def test_shared_templates_can_be_sent_but_not_modified_by_tenants(outreach, queue_db, monkeypatch):
+    client, db, meeting, sender = outreach
+    monkeypatch.setattr(queue_db, 'ensure_integrations_tables', lambda: None)
+    with queue_db.get_cursor() as (cur, _):
+        cur.execute('''CREATE TABLE email_templates (id integer PRIMARY KEY, company_id integer,
+                       kind text, subject text, body text);
+                       INSERT INTO email_templates VALUES
+                       (91,NULL,'interview_invite','Shared interview','<p>Shared invitation</p>'),
+                       (92,2,'interview_invite','Other workspace','<p>Do not send</p>');''')
+    db.get_email_template.side_effect = queue_db.get_email_template
+    scheduled = client.post('/api/schedule-interview', json=interview_body(
+        email_template_id=91, meeting_provider='none'))
+    assert scheduled.status_code == 200 and scheduled.json()['email']['success']
+    sent = client.post('/api/send-candidate-email', json=mail_body(
+        raw_subject='', raw_body='', template_id=91, position='Engineer'))
+    assert sent.status_code == 200 and sent.json()['success']
+    for endpoint, data in [('/api/schedule-interview', interview_body(email_template_id=92)),
+                           ('/api/send-candidate-email', mail_body(raw_subject='', raw_body='', template_id=92))]:
+        assert client.post(endpoint, json=data).status_code == 404
+    assert client.put('/api/email-templates/91', json={'subject': 'Changed'}).status_code == 404
+    assert client.delete('/api/email-templates/91').status_code == 404
+    assert sender.call_count == 2
+    meeting.assert_not_called()
+    db.upsert_email_template.assert_not_called()
+    db.delete_email_template.assert_not_called()
+
+
 @pytest.mark.parametrize('failure', ['no_id', 'exception'])
 def test_accepted_email_stays_accepted_when_audit_cannot_be_recorded(outreach, caplog, failure):
     client, db, _meeting, sender = outreach

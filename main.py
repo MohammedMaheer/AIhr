@@ -12873,7 +12873,8 @@ async def schedule_interview(request: Request, user: dict = Depends(require_auth
         email_template = None
         if data.get('send_invite_email'):
             if data.get('email_template_id'):
-                email_template = await asyncio.to_thread(db.get_email_template, data['email_template_id'], company_id)
+                email_template = await asyncio.to_thread(db.get_email_template, data['email_template_id'], company_id,
+                                                         allow_shared=True)
                 if not email_template:
                     raise HTTPException(status_code=404, detail="Template not found")
             else:
@@ -13217,7 +13218,7 @@ async def send_candidate_email_endpoint(request: Request,
         if not tpl_id:
             raise HTTPException(status_code=422,
                                 detail="Provide template_id, or raw_subject+raw_body")
-        tpl = await asyncio.to_thread(db.get_email_template, tpl_id, company_id)
+        tpl = await asyncio.to_thread(db.get_email_template, tpl_id, company_id, allow_shared=True)
         if not tpl:
             raise HTTPException(status_code=404, detail="Template not found")
         subj_tpl, body_tpl, kind = tpl["subject"], tpl["body"], tpl["kind"]

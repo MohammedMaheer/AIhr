@@ -709,6 +709,7 @@ _jd_preparation_cache = PreparationCache(
     max_entries=int(os.getenv("JD_PREPARATION_CACHE_MAX_ENTRIES", "128")),
     ttl_seconds=float(os.getenv("JD_PREPARATION_CACHE_TTL_SECONDS", "900")),
 )
+_durable_jd_preparation = None
 _search_reuse = SearchReuse()
 
 
@@ -727,12 +728,20 @@ def _prepare_search_input(operation: str, query: str, user: dict,
     }
     compute = functions[operation]
     expected_field = "all_keywords" if operation == "keywords" else "optimized_query"
+    def cacheable(value):
+        return (isinstance(value, dict) and value.get('success') is True and not value.get('fallback_used')
+                and not value.get('fallback') and bool(value.get(expected_field)))
+
+    def prepare():
+        calculate = lambda: compute(query, token_tracker)
+        durable = _durable_jd_preparation
+        if durable is None:
+            return calculate()
+        prompt = KEYWORD_EXTRACTION_PROMPT if operation == 'keywords' else KEYWORD_PROMPT
+        return durable.get_or_compute(durable.identity(operation, query, user, prompt), calculate, cacheable)
+
     return _jd_preparation_cache.get_or_compute(
-        PreparationCache.key(operation, query, user, company_preparation=True),
-        lambda: compute(query, token_tracker),
-        lambda value: (isinstance(value, dict) and value.get("success") is True
-                       and not value.get("fallback_used") and bool(value.get(expected_field))),
-    )
+        PreparationCache.key(operation, query, user, company_preparation=True), prepare, cacheable)
 
 
 class ProgressTracker:
@@ -4481,6 +4490,15 @@ async def startup_event():
     if local_queue_enabled():
         if using_deepseek():
             from services.deepseek_provider import get_client
+            if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+                from services.search_preparation_cache import DurablePreparationCache
+                global _durable_jd_preparation
+                try:
+                    preparation = DurablePreparationCache(get_db_manager())
+                    await asyncio.to_thread(preparation.ensure_schema)
+                    _durable_jd_preparation = preparation
+                except Exception as exc:
+                    logger.warning('Durable search preparation unavailable: %s', type(exc).__name__)
             try:
                 await asyncio.wait_for(asyncio.to_thread(lambda: get_client().chat.completions), timeout=12)
             except Exception as exc:

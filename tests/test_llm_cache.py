@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from services.llm_cache import PreparationCache
+from test_durable_search import queue_db  # noqa: F401 - isolated PostgreSQL fixture
 
 
 USER = {"id": 1, "user_type": "tenant_admin", "company": {"company_id": 7}}
@@ -209,3 +210,46 @@ def test_team_reuses_exact_preparation_without_changing_outputs_or_charging_toke
     other = main.TokenTracker()
     main._prepare_search_input('keywords', 'Same complete original JD', {**USER, 'company': {'company_id': 8}}, other)
     assert len(calls) == 3 and other.get_summary()['total_tokens'] == 1200
+
+
+def test_durable_preparation_reuses_exact_outputs_after_process_cache_is_lost(queue_db, monkeypatch):
+    import main
+    from services.search_preparation_cache import DurablePreparationCache
+
+    cache = DurablePreparationCache(queue_db)
+    cache.ensure_schema()
+    monkeypatch.setattr(main, '_durable_jd_preparation', cache)
+    monkeypatch.setattr(main, '_jd_preparation_cache', PreparationCache())
+    original = {'success': True, 'all_keywords': ['SQL', 'Python'], 'keywords_by_category': {'tools': ['SQL', 'Python']}}
+    monkeypatch.setattr(main, 'extract_standardized_keywords_from_jd', lambda *_: original)
+    assert main._prepare_search_input('keywords', 'Same exact job description', USER) == original
+
+    monkeypatch.setattr(main, '_durable_jd_preparation', DurablePreparationCache(queue_db))
+    monkeypatch.setattr(main, '_jd_preparation_cache', PreparationCache())
+    monkeypatch.setattr(main, 'extract_standardized_keywords_from_jd', lambda *_: pytest.fail('Unexpected paid retry'))
+    peer = {**USER, 'id': 2, 'user_type': 'tenant_user'}
+    assert main._prepare_search_input('keywords', 'Same exact job description', peer) == original
+
+
+def test_durable_preparation_never_reuses_expired_failed_or_differently_scoped_values(queue_db, monkeypatch):
+    from services.search_preparation_cache import DurablePreparationCache
+
+    cache = DurablePreparationCache(queue_db)
+    cache.ensure_schema()
+    monkeypatch.setenv('LLM_PROVIDER', 'deepseek')
+    good = {'success': True, 'optimized_query': 'SQL developer'}
+    valid = lambda result: result.get('success') is True
+    key = cache.identity('query', 'Exact posting', USER, 'Prompt v1')
+    assert cache.identity('query', 'Exact posting', USER, 'Prompt v2') != key
+    assert cache.identity('query', 'Different posting', USER, 'Prompt v1') != key
+    assert cache.identity('query', 'Exact posting', {**USER, 'company': {'company_id': 8}}, 'Prompt v1') != key
+    assert cache.identity('keywords', 'Exact posting', USER, 'Prompt v1') != key
+    assert cache.get_or_compute(key, lambda: {'success': False}, valid) == {'success': False}
+    assert cache.get_or_compute(key, lambda: good, valid) == good
+    with queue_db.get_cursor() as (cur, _):
+        cur.execute("UPDATE search_preparation_cache SET expires_at=now()-interval '1 minute'")
+    fresh = {**good, 'optimized_query': 'Backend SQL developer'}
+    assert cache.get_or_compute(key, lambda: fresh, valid) == fresh
+    assert cache.get_or_compute(key, lambda: pytest.fail('Fresh value was not stored'), valid) == fresh
+    monkeypatch.setenv('DEEPSEEK_MODEL', 'other-model')
+    assert cache.identity('query', 'Exact posting', USER, 'Prompt v1') != key

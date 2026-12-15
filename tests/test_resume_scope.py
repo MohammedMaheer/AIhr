@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 import main
-from services.resume_folders import normalize_folders, folder_sql, source_in_folders, inventory, searchable_count, tag_inventory
+from services.resume_folders import normalize_folders, folder_sql, source_in_folders, inventory, named_resumes, searchable_count, tag_inventory
 from services.resume_filters import normalize_filters, filters_sql, received_date, tags_from_text, refresh_existing_metadata
 from services.resume_library import list_uploads, preview_upload
 from test_durable_search import queue_db
@@ -102,6 +102,41 @@ def library_db(queue_db):
             cur.execute('''INSERT INTO resume_uploads(file_name,file_path,file_size,mime_type,company_id,upload_timestamp)
                 VALUES (%s,%s,10,'application/pdf',%s,%s)''',(f'{resume_id}-cv.pdf',f'gs://{bucket}/{folder}/cv.pdf',company,uploaded))
     return queue_db
+
+
+def test_name_lookup_uses_exact_cv_heading_and_retains_all_filters(library_db):
+    with library_db.get_cursor() as (cur, _):
+        cur.execute('''UPDATE resume_embeddings SET extracted_text=%s,candidate_years=4.5
+                       WHERE id IN (1,3,4,5)''', ('  Fictional   Person\r\nCV details',))
+        cur.execute('UPDATE resume_embeddings SET source_email_context=%s WHERE id=2', ('Fictional Person',))
+    filters = {'tags': ['UI design'], 'date_basis': 'received', 'date_from': '2026-04-30', 'date_to': '2026-04-30'}
+    results = named_resumes(library_db, USER, 'fictional person', 'Position', FOLDERS, filters, 10)
+    assert len(results) == 1 and results[0]['file_path'].endswith('/Networking/Nov 2026/cv.pdf')
+    analysis = results[0]['gemini_analysis']
+    assert analysis['scorecard_type'] == 'candidate_name_match' and 'match_score' not in analysis
+    assert analysis['hr_scorecard']['candidate_overview']['experience_years'] == 4.5
+    assert named_resumes(library_db, USER, 'name: fictional person', 'Position', FOLDERS,
+                         {**filters, 'tags': ['Web design']}, 10) == []
+    assert named_resumes(library_db, USER, 'Data Analyst', 'Position', [], {}, 10) is None
+    assert named_resumes(library_db, USER, 'fictional person with 3 years', 'Position', [], {}, 10) is None
+
+
+def test_name_lookup_completes_without_keyword_calls(library_db, monkeypatch):
+    with library_db.get_cursor() as (cur, _):
+        cur.execute('UPDATE resume_embeddings SET extracted_text=%s WHERE id=1', ('Fictional Person\nCV details',))
+    db = MagicMock()
+    db.get_cursor = library_db.get_cursor
+    db.claim_hr_scorecard_task.return_value = {'user_id': '7', 'company_id': 1, 'query': 'Fictional Person',
+                                              'job_title': 'Position', 'result_count': 10}
+    monkeypatch.setenv('SMARTHR_LOCAL_MODE', '1')
+    monkeypatch.setattr(main, 'get_db_manager', lambda: db)
+    monkeypatch.setattr(main, 'update_task_status', MagicMock())
+    prepare = MagicMock(side_effect=AssertionError('Calling a provider for a name lookup'))
+    monkeypatch.setattr(main, '_prepare_search_input', prepare)
+    response = asyncio.run(main.run_hr_scorecard_task({'task_id': 'qa-name', 'user_data': USER}))
+    assert response['success'] and response['results'] == 1
+    assert db.complete_hr_task.call_args.args[2]['token_usage']['total_calls'] == 0
+    prepare.assert_not_called()
 
 
 @pytest.mark.parametrize('advanced', [True, False])

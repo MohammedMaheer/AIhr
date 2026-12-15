@@ -4479,9 +4479,17 @@ async def startup_event():
 
     from services.task_queue import SearchWorker, local_queue_enabled
     if local_queue_enabled():
+        if using_deepseek():
+            from services.deepseek_provider import get_client
+            try:
+                await asyncio.wait_for(asyncio.to_thread(lambda: get_client().chat.completions), timeout=12)
+            except Exception as exc:
+                logger.warning('Local AI client warmup unavailable: %s', type(exc).__name__)
         worker = SearchWorker(get_db_manager, run_hr_scorecard_task,
+            heartbeat_seconds=10, lease_seconds=45,
             max_active=int(os.getenv('TASK_MAX_ACTIVE', '2')),
-            max_attempts=int(os.getenv('TASK_MAX_ATTEMPTS', '3')))
+            max_attempts=int(os.getenv('TASK_MAX_ATTEMPTS', '3')),
+            timeout_seconds=int(os.getenv('TASK_SEARCH_TIMEOUT_SECONDS', '240')))
         worker.start()
         app.state.search_worker = worker
 
@@ -9433,7 +9441,7 @@ async def process_hr_scorecard_task(request: Request):
 
 async def run_hr_scorecard_task(task_payload):
     """Shared execution path for signed Cloud Tasks and the durable VPS worker."""
-    from services.task_lease import PermanentTaskError, TaskLeaseLost, current_lease
+    from services.task_lease import PermanentTaskError, SearchAssessmentUnavailable, TaskLeaseLost, current_lease
     lease = current_lease.get()
     try:
         task_id = task_payload.get('task_id')
@@ -9489,6 +9497,17 @@ async def run_hr_scorecard_task(task_payload):
         # Initialize token tracking and timing
         token_tracker = TokenTracker()
         start_time = time.time()
+
+        if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+            from services.resume_folders import named_resumes
+            name_results = await asyncio.to_thread(named_resumes, db_idem, user_data, query, job_title,
+                                                   folder_filters, resume_filters, result_count)
+            if name_results is not None:
+                await asyncio.to_thread(db_idem.complete_hr_task, task_id, name_results,
+                    {'step': 'completed', 'mode': 'name_lookup', 'requested_results': result_count,
+                     'returned_results': len(name_results), 'processing_time_seconds': round(time.time()-start_time, 2),
+                     'token_usage': token_tracker.get_summary()}, lease[1] if lease else None)
+                return {'success': True, 'results': len(name_results)}
 
         if folder_filters or resume_filters:
             from services.resume_folders import searchable_count
@@ -9588,7 +9607,7 @@ async def run_hr_scorecard_task(task_payload):
                     result_list = fb_results
                     found_count = len(fb_results)
             except Exception as fb_err:
-                logging.error("Raw-query fallback failed: %s", fb_err)
+                raise RuntimeError('Raw-query retrieval could not be completed') from fb_err
 
         if folder_filters:
             result_list = [result for result in result_list if source_in_folders(
@@ -9864,7 +9883,7 @@ async def run_hr_scorecard_task(task_payload):
             print(f"Exact-match fill progress: {len(results)}/{result_count} after {batch_start}/{found_count} CVs")
 
         if not results and completed_counter['analysis_failures']:
-            raise RuntimeError("Candidate assessment failed; no unverified results were accepted")
+            raise SearchAssessmentUnavailable()
 
         # Build hr_scorecards list from successful analyses
         hr_scorecards = [
@@ -10052,7 +10071,8 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                     'document_name': row_dict.get('candidate_name') or 'Candidate',
                     'file_path': row_dict.get('file_path'),
                     'gemini_analysis': gemini_analysis,
-                    'analysis_type': 'comprehensive_hr_scorecard',
+                    'analysis_type': 'candidate_name_match' if gemini_analysis.get('scorecard_type') == 'candidate_name_match'
+                    else 'comprehensive_hr_scorecard',
                     'match_score': row_dict.get('match_score') or gemini_analysis.get('match_score', 0),
                 })
                 if gemini_analysis.get('success') and gemini_analysis.get('hr_scorecard'):
@@ -10069,6 +10089,7 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                 "query": task_status.get('query', ''),
                 "job_title": task_status.get('job_title', 'Position'),
                 "search_strategy": "hr_scorecard_comprehensive",
+                "assessment_incomplete": bool(progress.get('assessment_failures')),
                 "total_results": total,
                 "results": normalized_results,
                 "hr_scorecards": hr_scorecards,

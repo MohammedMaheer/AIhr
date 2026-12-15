@@ -667,6 +667,7 @@ class DatabaseManager:
                         JSON_BUILD_OBJECT(
                             'name', sr.candidate_name,
                             'score', sr.match_score,
+                            'name_match', sr.gemini_analysis->>'scorecard_type' = 'candidate_name_match',
                             'role', sr.position_applied
                         ) ORDER BY sr.match_score DESC
                     ) FILTER (WHERE sr.id IS NOT NULL) as top_results

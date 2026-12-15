@@ -4,7 +4,7 @@ from contextlib import suppress
 import logging
 import os
 
-from services.task_lease import PermanentTaskError, TaskLeaseLost, current_lease
+from services.task_lease import PermanentTaskError, SearchAssessmentUnavailable, TaskLeaseLost, current_lease
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,8 @@ class SearchWorker:
                     await work
             permanent = isinstance(exc, PermanentTaskError) or getattr(exc, "status_code", 500) in (400, 403, 404, 422)
             error = "Search failed. Please retry or contact support with the task ID."
+            if isinstance(exc, SearchAssessmentUnavailable):
+                error = "AI assessment was unavailable. This does not mean there are no matches. Please try the search again shortly."
             logger.warning("Search attempt failed: task=%s attempt=%s type=%s",
                            job["task_id"], job["attempt_count"], type(exc).__name__)
             await asyncio.to_thread(database.release_hr_task, job["task_id"], job["lease_token"],

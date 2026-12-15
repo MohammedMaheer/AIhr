@@ -2110,6 +2110,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         return {
                             results: data.results || [],
                             total_results: data.total_results || (data.results ? data.results.length : 0),
+                            assessment_incomplete: data.assessment_incomplete === true,
                             query: data.query || '',
                             job_title: data.job_title || 'Position',
                             search_strategy: data.search_strategy || 'hr_scorecard_comprehensive',
@@ -2198,12 +2199,14 @@ document.addEventListener('DOMContentLoaded', function () {
         const candidateCount = document.getElementById('candidate-count');
         if (candidateCount) {
             candidateCount.textContent = `${highScoreResults.length} ${highScoreResults.length === 1 ? 'result' : 'results'}`;
+            if (data.assessment_incomplete) candidateCount.textContent += ' · Partial';
         }
 
         // Inject "Export All" button into the split-view header (idempotent).
         try {
             const headerEl = candidateCount ? candidateCount.closest('.split-view-header') : null;
-            if (headerEl && !headerEl.querySelector('#export-all-btn') && highScoreResults.length > 0) {
+            const canExport = highScoreResults.some(result => result.gemini_analysis?.scorecard_type !== 'candidate_name_match');
+            if (headerEl && !headerEl.querySelector('#export-all-btn') && canExport) {
                 const btn = document.createElement('button');
                 btn.id = 'export-all-btn';
                 btn.type = 'button';
@@ -2216,7 +2219,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 headerEl.appendChild(btn);
             } else if (headerEl) {
                 const existing = headerEl.querySelector('#export-all-btn');
-                if (existing) existing.style.display = highScoreResults.length > 0 ? '' : 'none';
+                if (existing) existing.style.display = canExport ? '' : 'none';
             }
         } catch (e) {
             console.warn('Could not inject Export All button:', e);
@@ -2272,7 +2275,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 const candidateName = extractCandidateName(candidate, analysisData, index);
                 const candidateRole = analysisData?.candidate_overview?.position_applied_for || 'Position';
                 const candidateLocation = analysisData?.candidate_overview?.location || 'Not specified';
-                const matchStatus = getMatchStatus(score);
+                const identityOnly = analysis.scorecard_type === 'candidate_name_match';
+                const matchStatus = identityOnly ? 'Name match' : getMatchStatus(score);
                 const esc = window.escapeHtml || ((value) => {
                     const div = document.createElement('div');
                     div.textContent = value == null ? '' : String(value);
@@ -2309,7 +2313,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         ${renderCriteriaBadges(candidate)}
                     </div>
                     <div class="candidate-list-score">
-                        <div class="candidate-list-score-value">${safeScore}%</div>
+                        ${identityOnly ? '' : `<div class="candidate-list-score-value">${safeScore}%</div>`}
                         <div class="candidate-list-score-status ${safeStatusClass}">${esc(matchStatus)}</div>
                     </div>
                 `;
@@ -2515,6 +2519,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
             // Improved analysis data extraction with more debugging
             const analysis = candidate.gemini_analysis || candidate.analysis || candidate;
+            const identityOnly = analysis.scorecard_type === 'candidate_name_match';
             const analysisData = analysis.hr_scorecard ||
                 analysis.analysis_json ||
                 analysis.scorecard ||
@@ -2726,9 +2731,9 @@ document.addEventListener('DOMContentLoaded', function () {
                             </div>
                         </div>
                         <div class="professional-match-score">
-                            <div class="professional-score-circle" style="--score-deg: ${safeScore * 3.6}deg;">
+                            ${identityOnly ? '' : `<div class="professional-score-circle" style="--score-deg: ${safeScore * 3.6}deg;">
                                 <div class="professional-score-text">${safeScore}%</div>
-                            </div>
+                            </div>`}
                             <div class="professional-match-status">${esc(matchStatus)}</div>
                         </div>
                     </div>
@@ -2736,6 +2741,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
                 <!-- Professional Card Body -->
                 <div class="professional-card-body">
+                    ${identityOnly ? '' : `
                     <!-- AI Analysis Section -->
                     <div class="professional-section">
                         <h2 class="professional-section-title">
@@ -2966,6 +2972,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
                     <!-- Separator Line -->
                     <div class="hr-separator"></div>
+                    `}
                     
                     <!-- HR Actions Section -->
                     <div class="professional-section">
@@ -4049,7 +4056,7 @@ document.addEventListener('DOMContentLoaded', function () {
                                                         ${esc(result.name || 'Unknown')}
                                                     </span>
                                                 </div>
-                                                <span class="text-xs font-bold text-green-600">${window.safeNumber(result.score)}%</span>
+                                                <span class="text-xs font-bold text-green-600">${result.name_match ? 'Name match' : `${window.safeNumber(result.score)}%`}</span>
                                             </div>
                                         `).join('') :
                         '<span class="text-xs text-gray-400">No preview available</span>'

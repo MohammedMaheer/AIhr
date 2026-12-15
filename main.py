@@ -3873,7 +3873,17 @@ def _enrich_scorecard_evidence(
     return scorecard
 
 
-async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_title: str = "Position", standardized_keywords: List[str] = None, token_tracker: TokenTracker = None, file_path: Optional[str] = None, user_context: Optional[dict] = None) -> Dict[str, Any]:
+def _assessment_rejected_before_keywords(scorecard, criteria):
+    """Only reject on fields the keyword pass cannot change."""
+    if (criteria is None or not isinstance(scorecard, dict) or not scorecard.get('candidate_overview')
+            or not isinstance(scorecard['candidate_overview'], dict) or not isinstance(scorecard.get('score_breakdown'), dict)):
+        return False
+    from search_criteria import evaluate_criteria
+    verdict = evaluate_criteria({'hr_scorecard': scorecard}, criteria)
+    return any(miss['criterion'] in {'location', 'experience_years', 'language'} for miss in verdict['misses'])
+
+
+async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_title: str = "Position", standardized_keywords: List[str] = None, token_tracker: TokenTracker = None, file_path: Optional[str] = None, user_context: Optional[dict] = None, *, strict_criteria=None) -> Dict[str, Any]:
     """Generate comprehensive HR scorecard analysis for resume screening"""
     print(f"\n🏢 HR SCORECARD ANALYSIS STARTING")
     print(f"📝 Job requirements: '{query[:100]}...'")
@@ -4128,6 +4138,10 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
 
                 try:
                     scorecard_json = json.loads(clean_text)
+                    if standardized_keywords and strict_criteria is not None:
+                        _sanitize_scorecard_identity(scorecard_json, file_path)
+                        if _assessment_rejected_before_keywords(scorecard_json, strict_criteria):
+                            return {'success': False, 'scorecard_type': 'criteria_rejected_before_keywords'}
                     overall_score = scorecard_json.get('candidate_overview', {}).get('overall_match_score', 0)
 
                     # ALWAYS apply standardized keyword analysis (replace any LLM-generated keywords)
@@ -9672,7 +9686,7 @@ async def run_hr_scorecard_task(task_payload):
         max_concurrency = max(1, min(int(os.getenv('SCORECARD_CONCURRENCY', '15')), 32))
         sem = asyncio.Semaphore(max_concurrency)
         progress_lock = asyncio.Lock()
-        completed_counter = {'n': 0, 'cache_hits': 0, 'analysis_failures': 0, 'unreadable': 0}
+        completed_counter = {'n': 0, 'cache_hits': 0, 'analysis_failures': 0, 'unreadable': 0, 'pre_keyword_rejections': 0}
         user_bucket, _user_datastore = get_company_resources(user)
 
         async def _process_one(idx: int, result):
@@ -9821,16 +9835,22 @@ async def run_hr_scorecard_task(task_payload):
                             file_content = "Direct analysis"
 
                 if file_content and 'gemini_analysis' not in document_data:
+                    assessment_options = {}
+                    if (using_deepseek() and os.getenv('SMARTHR_EARLY_CRITERIA_REJECTION') == '1'
+                            and not task_search_criteria.is_empty()):
+                        assessment_options['strict_criteria'] = task_search_criteria
                     async with sem:
                         hr_analysis = await analyze_resume_with_hr_scorecard(
                             file_content, query, job_title,
                             standardized_keywords, token_tracker,
-                            file_path=file_path_for_cache, user_context=user
+                            file_path=file_path_for_cache, user_context=user, **assessment_options
                         )
                     document_data["gemini_analysis"] = hr_analysis
                     document_data["analysis_type"] = "comprehensive_hr_scorecard"
                     hr_analysis['input_source'] = 'full_document'
-                    if not verified_scorecard(hr_analysis):
+                    if hr_analysis.get('scorecard_type') == 'criteria_rejected_before_keywords':
+                        completed_counter['pre_keyword_rejections'] += 1
+                    elif not verified_scorecard(hr_analysis):
                         completed_counter['analysis_failures'] += 1
 
                     # Persist to cache on success
@@ -9967,6 +9987,7 @@ async def run_hr_scorecard_task(task_payload):
                 'token_usage': token_summary,
                 'unreadable_candidates': completed_counter['unreadable'],
                 'assessment_failures': completed_counter['analysis_failures'],
+                'pre_keyword_rejections': completed_counter['pre_keyword_rejections'],
                 'assessed_candidates': completed_counter['n'],
             }
 

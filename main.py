@@ -9681,10 +9681,11 @@ async def run_hr_scorecard_task(task_payload):
             else:
                 cache_company_id = getattr(user['company'], 'id', None)
 
-        # Concurrency cap — Gemini 2.5 Flash regional quota easily handles
-        # 10+ concurrent. Bump via SCORECARD_CONCURRENCY env var.
+        # Keep cache and document reads parallel. Queue fresh assessments here
+        # instead of consuming provider admission time while waiting for a slot.
         max_concurrency = max(1, min(int(os.getenv('SCORECARD_CONCURRENCY', '15')), 32))
-        sem = asyncio.Semaphore(max_concurrency)
+        from services.deepseek_provider import MAX_CONCURRENT
+        sem = asyncio.Semaphore(min(max_concurrency, MAX_CONCURRENT) if using_deepseek() else max_concurrency)
         progress_lock = asyncio.Lock()
         completed_counter = {'n': 0, 'cache_hits': 0, 'analysis_failures': 0, 'unreadable': 0, 'pre_keyword_rejections': 0}
         user_bucket, _user_datastore = get_company_resources(user)
@@ -9903,22 +9904,17 @@ async def run_hr_scorecard_task(task_payload):
                 })
             return document_data
 
-        # Only score enough additional CVs to fill the remaining verified slots.
-        results = []
-        batch_start = 0
-        from services.task_queue import gather_candidates
-        while batch_start < len(result_list) and len(results) < result_count:
-            batch_size = min(max_concurrency, result_count - len(results))
-            batch = result_list[batch_start:batch_start + batch_size]
-            batch_results = await gather_candidates([
-                _process_one(batch_start + i, r) for i, r in enumerate(batch)
-            ])
-            batch_start += len(batch)
-            batch_results = [r for r in batch_results
-                if verified_scorecard(r.get('gemini_analysis'))]
-            apply_criteria_to_results(batch_results, task_search_criteria, strict=True, min_kept=0)
-            results.extend(batch_results)
-            print(f"Exact-match fill progress: {len(results)}/{result_count} after {batch_start}/{found_count} CVs")
+        from services.task_queue import fill_candidates
+
+        async def _assess_exact(index, item):
+            row = await _process_one(index, item)
+            if not verified_scorecard(row.get('gemini_analysis')):
+                return None
+            matches = apply_criteria_to_results([row], task_search_criteria, strict=True, min_kept=0)
+            return row if matches else None
+
+        results = await fill_candidates(result_list, _assess_exact, limit=result_count,
+                                        concurrency=max_concurrency)
 
         if not results and completed_counter['analysis_failures']:
             raise SearchAssessmentUnavailable()

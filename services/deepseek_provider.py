@@ -12,7 +12,8 @@ BASE_URL = "https://api.deepseek.com"
 _client = None
 _client_key = None
 _lock = threading.Lock()
-_requests = threading.BoundedSemaphore(max(1, int(os.getenv("AI_MAX_CONCURRENT", "4"))))
+MAX_CONCURRENT = max(1, int(os.getenv("AI_MAX_CONCURRENT", "4")))
+_requests = threading.BoundedSemaphore(MAX_CONCURRENT)
 log = logging.getLogger(__name__)
 
 

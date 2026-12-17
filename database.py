@@ -667,6 +667,7 @@ class DatabaseManager:
                         JSON_BUILD_OBJECT(
                             'name', sr.candidate_name,
                             'score', sr.match_score,
+                            'name_match', sr.gemini_analysis->>'scorecard_type' = 'candidate_name_match',
                             'role', sr.position_applied
                         ) ORDER BY sr.match_score DESC
                     ) FILTER (WHERE sr.id IS NOT NULL) as top_results
@@ -1835,13 +1836,13 @@ class DatabaseManager:
             cursor.execute(sql, params)
             return cursor.fetchall()
 
-    def get_email_template(self, template_id, company_id):
+    def get_email_template(self, template_id, company_id, *, allow_shared=False):
         self.ensure_integrations_tables()
         with self.get_cursor() as (cursor, conn):
             cursor.execute("""
                 SELECT * FROM email_templates
-                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND %s IS NULL))
-            """, (template_id, company_id, company_id))
+                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND (%s OR %s IS NULL)))
+            """, (template_id, company_id, allow_shared, company_id))
             return cursor.fetchone()
 
     def delete_email_template(self, template_id, company_id):

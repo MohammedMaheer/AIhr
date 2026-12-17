@@ -4,7 +4,7 @@ from contextlib import suppress
 import logging
 import os
 
-from services.task_lease import PermanentTaskError, TaskLeaseLost, current_lease
+from services.task_lease import PermanentTaskError, SearchAssessmentUnavailable, TaskLeaseLost, current_lease
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,8 @@ class SearchWorker:
                     await work
             permanent = isinstance(exc, PermanentTaskError) or getattr(exc, "status_code", 500) in (400, 403, 404, 422)
             error = "Search failed. Please retry or contact support with the task ID."
+            if isinstance(exc, SearchAssessmentUnavailable):
+                error = "AI assessment was unavailable. This does not mean there are no matches. Please try the search again shortly."
             logger.warning("Search attempt failed: task=%s attempt=%s type=%s",
                            job["task_id"], job["attempt_count"], type(exc).__name__)
             await asyncio.to_thread(database.release_hr_task, job["task_id"], job["lease_token"],
@@ -108,13 +110,33 @@ class SearchWorker:
             await asyncio.sleep(self.poll_seconds)
 
 
-async def gather_candidates(awaitables):
-    """Do not leave sibling provider tasks running after a failed/cancelled batch."""
-    tasks = [asyncio.create_task(item) for item in awaitables]
+async def fill_candidates(items, assess, *, limit, concurrency):
+    """Refill rejected slots without speculating past the last possible match."""
+    if concurrency < 1:
+        raise ValueError("Candidate concurrency must be positive")
+    active = {}
+    accepted = {}
+    cursor = 0
     try:
-        return await asyncio.gather(*tasks)
+        while True:
+            # Every outstanding CV might qualify. Reserve one slot for each.
+            window = min(concurrency, limit - len(accepted))
+            while cursor < len(items) and len(active) < window:
+                task = asyncio.create_task(assess(cursor, items[cursor]))
+                active[task] = cursor
+                cursor += 1
+            if not active:
+                break
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                index = active.pop(task)
+                result = task.result()
+                if result is not None:
+                    accepted[index] = result
+        # The final score sort is stable: ties must follow retrieval, not completion.
+        return [accepted[index] for index in sorted(accepted)]
     finally:
-        for task in tasks:
+        for task in active:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*active, return_exceptions=True)

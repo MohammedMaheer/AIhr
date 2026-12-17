@@ -1,12 +1,14 @@
 """Explicit search scopes must constrain every retrieval branch, not ranking alone."""
 import asyncio
+import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
 import main
-from services.resume_folders import normalize_folders, folder_sql, source_in_folders, inventory, searchable_count, tag_inventory
+from services.resume_folders import normalize_folders, folder_sql, source_in_folders, inventory, named_resumes, searchable_count, tag_inventory
 from services.resume_filters import normalize_filters, filters_sql, received_date, tags_from_text, refresh_existing_metadata
 from services.resume_library import list_uploads, preview_upload
 from test_durable_search import queue_db
@@ -77,14 +79,16 @@ def test_whitespace_normalization_does_not_invent_categories(text):
 @pytest.fixture
 def library_db(queue_db):
     with queue_db.get_cursor() as (cur, _):
-        cur.execute('''ALTER TABLE tenant_companies ADD COLUMN gcs_bucket_name TEXT;
+        cur.execute('''ALTER TABLE search_results ADD COLUMN created_at TIMESTAMP DEFAULT NOW();
+            ALTER TABLE tenant_companies ADD COLUMN gcs_bucket_name TEXT;
             INSERT INTO tenant_companies(id,gcs_bucket_name) VALUES (1,'fixture-bucket'),(2,'second-company');
             CREATE TABLE resume_uploads(id SERIAL PRIMARY KEY,file_name TEXT,file_path TEXT,file_size INTEGER,
             mime_type TEXT,company_id INTEGER,upload_timestamp TIMESTAMP);
             CREATE TABLE resume_embeddings(id SERIAL PRIMARY KEY,filename TEXT,folder TEXT,storage_bucket TEXT,company_id INTEGER,
             file_size INTEGER,content_type TEXT,extracted_text TEXT,text_length INTEGER,embedding vector(3),
             candidate_years NUMERIC,candidate_location TEXT,candidate_languages TEXT[],candidate_skills TEXT[],profile_source TEXT,
-            search_tags TEXT[] DEFAULT '{}',source_uploaded_at TIMESTAMP,source_received_at TIMESTAMPTZ);''')
+            search_tags TEXT[] DEFAULT '{}',source_uploaded_at TIMESTAMP,source_received_at TIMESTAMPTZ,
+            source_email_context TEXT NOT NULL DEFAULT '',source_email_metadata JSONB);''')
         for bucket, folder, company, tags, uploaded, received in [
             ('fixture-bucket','Networking/Nov 2026',1,['UI design'],'2026-11-06','2026-04-30T23:59:59Z'),
             ('fixture-bucket','Networking/Nov 2026/sub',1,['Web design'],'2026-11-06',None),
@@ -98,6 +102,41 @@ def library_db(queue_db):
             cur.execute('''INSERT INTO resume_uploads(file_name,file_path,file_size,mime_type,company_id,upload_timestamp)
                 VALUES (%s,%s,10,'application/pdf',%s,%s)''',(f'{resume_id}-cv.pdf',f'gs://{bucket}/{folder}/cv.pdf',company,uploaded))
     return queue_db
+
+
+def test_name_lookup_uses_exact_cv_heading_and_retains_all_filters(library_db):
+    with library_db.get_cursor() as (cur, _):
+        cur.execute('''UPDATE resume_embeddings SET extracted_text=%s,candidate_years=4.5
+                       WHERE id IN (1,3,4,5)''', ('  Fictional   Person\r\nCV details',))
+        cur.execute('UPDATE resume_embeddings SET source_email_context=%s WHERE id=2', ('Fictional Person',))
+    filters = {'tags': ['UI design'], 'date_basis': 'received', 'date_from': '2026-04-30', 'date_to': '2026-04-30'}
+    results = named_resumes(library_db, USER, 'fictional person', 'Position', FOLDERS, filters, 10)
+    assert len(results) == 1 and results[0]['file_path'].endswith('/Networking/Nov 2026/cv.pdf')
+    analysis = results[0]['gemini_analysis']
+    assert analysis['scorecard_type'] == 'candidate_name_match' and 'match_score' not in analysis
+    assert analysis['hr_scorecard']['candidate_overview']['experience_years'] == 4.5
+    assert named_resumes(library_db, USER, 'name: fictional person', 'Position', FOLDERS,
+                         {**filters, 'tags': ['Web design']}, 10) == []
+    assert named_resumes(library_db, USER, 'Data Analyst', 'Position', [], {}, 10) is None
+    assert named_resumes(library_db, USER, 'fictional person with 3 years', 'Position', [], {}, 10) is None
+
+
+def test_name_lookup_completes_without_keyword_calls(library_db, monkeypatch):
+    with library_db.get_cursor() as (cur, _):
+        cur.execute('UPDATE resume_embeddings SET extracted_text=%s WHERE id=1', ('Fictional Person\nCV details',))
+    db = MagicMock()
+    db.get_cursor = library_db.get_cursor
+    db.claim_hr_scorecard_task.return_value = {'user_id': '7', 'company_id': 1, 'query': 'Fictional Person',
+                                              'job_title': 'Position', 'result_count': 10}
+    monkeypatch.setenv('SMARTHR_LOCAL_MODE', '1')
+    monkeypatch.setattr(main, 'get_db_manager', lambda: db)
+    monkeypatch.setattr(main, 'update_task_status', MagicMock())
+    prepare = MagicMock(side_effect=AssertionError('Calling a provider for a name lookup'))
+    monkeypatch.setattr(main, '_prepare_search_input', prepare)
+    response = asyncio.run(main.run_hr_scorecard_task({'task_id': 'qa-name', 'user_data': USER}))
+    assert response['success'] and response['results'] == 1
+    assert db.complete_hr_task.call_args.args[2]['token_usage']['total_calls'] == 0
+    prepare.assert_not_called()
 
 
 @pytest.mark.parametrize('advanced', [True, False])
@@ -135,6 +174,30 @@ def test_normalized_tags_feed_scoped_sql_without_changing_resume_content(library
 
     assert [row['id'] for row in rows] == ['1']
     assert searchable_count(library_db, USER, FOLDERS, {'tags': ['Graphic design']}) == 1
+
+
+@pytest.mark.parametrize('advanced', [True, False])
+def test_original_criteria_recover_eligible_cv_outside_rewritten_semantic_pool(library_db, monkeypatch, advanced):
+    with library_db.get_cursor() as (cursor, _):
+        cursor.execute("""UPDATE resume_embeddings SET candidate_years=5,
+            candidate_skills=ARRAY['Python'], candidate_languages=ARRAY[]::text[],
+            candidate_location='Dubai, UAE', profile_source='fixture'""")
+        cursor.execute("UPDATE resume_embeddings SET embedding='[0,1,0]' WHERE id=1")
+        cursor.execute("UPDATE resume_embeddings SET candidate_location='Paris, France' WHERE id=2")
+    monkeypatch.setattr(search, '_get_pool', lambda: library_db.pool)
+    embed = MagicMock(return_value=[1, 0, 0])
+    monkeypatch.setattr(search, '_embed_query', embed)
+    monkeypatch.setattr(search, '_advanced_schema_ensured', True)
+    monkeypatch.setattr(search, 'ADVANCED_SEARCH_ENABLED', advanced)
+    monkeypatch.setattr(search, '_candidate_pool_size', lambda *_: 1)
+
+    rows = search._vector_search('Python developer based in Paris', 1,
+        'company_id: ANY("1")', FOLDERS,
+        criteria_query='Python developer based in Dubai with 3-6 years experience')
+
+    embed.assert_called_once_with('Python developer based in Paris')
+    assert [row['id'] for row in rows] == ['1']
+    assert rows[0]['criteria_profile_status'] == 'exact'
 
 
 def test_library_pagination_scope_preview_and_metadata_no_vectors_changed(library_db):
@@ -216,7 +279,58 @@ def test_empty_explicit_scope_completes_without_paid_preparation(library_db, mon
             assert result['success'] and result['results']==0
         finally:current_lease.reset(token)
     asyncio.run(run())
-    assert library_db.get_task_status('qa-empty')['status']=='completed'
+    status=library_db.get_task_status('qa-empty')
+    assert status['status']=='completed'
+    progress=status['progress'];progress=json.loads(progress) if isinstance(progress,str) else progress
+    assert progress['token_usage']['total_tokens']==0 and progress['token_usage']['total_calls']==0
+    assert progress['processing_time_seconds']>=0
+
+
+@pytest.mark.parametrize('retrieval', ['empty','fallback-empty','outside-folder','cached-preparation'])
+def test_zero_retrieval_persists_preparation_usage_without_generating_scorecards(library_db,monkeypatch,retrieval):
+    monkeypatch.setattr(main,'get_db_manager',lambda:library_db)
+    monkeypatch.setattr(library_db,'get_hr_task_user',lambda *args:USER)
+    monkeypatch.setattr(main,'get_company_resources',lambda *args:('fixture-bucket','fixture-store'))
+    query='Figma designer';optimized='optimized Figma' if retrieval=='fallback-empty' else query
+    def prepare(kind,query,user,tracker):
+        if retrieval!='cached-preparation':
+            tracker.add_call(kind,'fixture-model',input_tokens=40,output_tokens=10)
+        return {'all_keywords':['Figma']} if kind=='keywords' else {'optimized_query':optimized}
+    monkeypatch.setattr(main,'_prepare_search_input',prepare)
+    client=MagicMock()
+    outside=SimpleNamespace(document=SimpleNamespace(content=SimpleNamespace(uri='gs://fixture-bucket/Outside/cv.pdf')))
+    client.search.return_value=SimpleNamespace(results=[outside] if retrieval=='outside-folder' else [])
+    monkeypatch.setattr(main,'get_search_client',lambda:client)
+    monkeypatch.setattr(main,'analyze_resume_with_hr_scorecard',MagicMock(side_effect=AssertionError('No CV assessment expected')))
+    payload={'task_id':'qa-zero-usage','user_data':{'id':7},'company_id':1,'folder_filters':FOLDERS}
+    library_db.save_hr_scorecard_task('qa-zero-usage',query,'Designer',10,'7',company_id=1,task_payload=payload)
+    claim=library_db.claim_next_hr_task()
+    from services.task_lease import current_lease
+    async def run():
+        token=current_lease.set(('qa-zero-usage',claim['lease_token']))
+        try:return await main.run_hr_scorecard_task(claim['task_payload'])
+        finally:current_lease.reset(token)
+    assert asyncio.run(run())['results']==0
+    status=library_db.get_task_status('qa-zero-usage');assert status['status']=='completed'
+    progress=status['progress'];progress=json.loads(progress) if isinstance(progress,str) else progress
+    usage=progress['token_usage'];calls=0 if retrieval=='cached-preparation' else 2
+    assert usage['total_calls']==calls and usage['failed_calls']==0
+    assert usage['total_input_tokens']==40*calls and usage['total_output_tokens']==10*calls
+    assert usage['total_tokens']==50*calls and len(usage['calls_detail'])==calls
+    assert progress['processing_time_seconds']>=0
+    assert progress['returned_results']==0 and progress['exact_match_shortfall']==10
+    assert client.search.call_count==(2 if retrieval=='fallback-empty' else 1)
+    main.analyze_resume_with_hr_scorecard.assert_not_called()
+    assert library_db.get_search_context(status['search_id'])['folder_filters']==FOLDERS
+    public_status=asyncio.run(main.get_hr_scorecard_task_status('qa-zero-usage',user=USER))
+    public_progress=public_status['progress']
+    if isinstance(public_progress,str):public_progress=json.loads(public_progress)
+    assert public_progress['token_usage']==usage
+    public_results=asyncio.run(main.get_hr_scorecard_task_results('qa-zero-usage',user=USER))
+    assert public_results['total_results']==0 and public_results['results']==[]
+    result_progress=public_results['task_info']['progress']
+    if isinstance(result_progress,str):result_progress=json.loads(result_progress)
+    assert result_progress['token_usage']==usage
 
 
 def test_vector_cache_distinguishes_folders_and_tags(monkeypatch):

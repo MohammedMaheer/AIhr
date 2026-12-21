@@ -8484,14 +8484,16 @@ async def smart_search_legacy_redirect(
 @app.get("/api/vector-status")
 async def get_vector_status(user: dict = Depends(require_auth)):
     """Get current vector search configuration status"""
+    local = os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}
     credentials_exist = os.path.exists(CREDENTIALS_PATH) or bool(os.environ.get("K_SERVICE"))
     return {
-        "configured": credentials_exist,
+        "configured": local or credentials_exist,
+        "backend": "pgvector" if local else "discovery_engine",
         "project_id": PROJECT_ID,
         "location": LOCATION,
         "datastore_id": get_company_resources(user)[1],
         "credentials_found": credentials_exist,
-        "credentials_path": CREDENTIALS_PATH
+        "credentials_path": None
     }
 
 @app.post("/api/multi-query-search")
@@ -11297,7 +11299,7 @@ async def get_search_history(
 
         # For tenant users and tenant admins, only show their own searches
         # For super admins, show all searches
-        if user['user_type'] in ['tenant_user', 'tenant_admin']:
+        if user['user_type'] != 'super_admin':
             company_id = _get_company_id(user)
             if not company_id:
                 raise HTTPException(403, 'Company context required')
@@ -11305,12 +11307,12 @@ async def get_search_history(
         else:  # super_admin
             user_filter = {}
 
-        history = db.get_search_history(
+        history = await asyncio.to_thread(db.get_search_history,
             limit=effective_page_size,
             offset=effective_offset,
             **user_filter,
         )
-        total = db.count_search_history(**user_filter)
+        total = await asyncio.to_thread(db.count_search_history, **user_filter)
 
         # Convert datetime objects to strings for JSON serialization
         for item in history:
@@ -12332,12 +12334,14 @@ async def delete_all_search_history(request: Request, user: dict = Depends(requi
     """Delete ALL search history rows for the current user."""
     try:
         db = get_db_manager()
-        company_id = (user.get("company_info") or {}).get("id")
-        deleted = db.delete_all_search_history_for_user(user['id'], company_id)
+        company_id = _get_company_id(user)
+        deleted = await asyncio.to_thread(db.delete_all_search_history_for_user, user['id'], company_id)
         return {"success": True, "deleted": deleted}
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Error clearing search history: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to clear search history: {str(e)}")
+        logger.warning("Could not clear search history: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to clear search history") from None
 
 
 @app.delete("/api/search-history/{search_id}")
@@ -12357,10 +12361,8 @@ async def delete_search_history(request: Request, search_id: int, user: dict = D
             tenant_company_id = None
         else:
             user_id = str(user['id'])
-            tenant_company_id = (user.get('company_info') or {}).get('id')
-            if tenant_company_id is None and isinstance(user.get('company'), dict):
-                tenant_company_id = user['company'].get('company_id') or user['company'].get('id')
-        success = db.delete_search_history(search_id, user_id, company_id=tenant_company_id)
+            tenant_company_id = _get_company_id(user)
+        success = await asyncio.to_thread(db.delete_search_history, search_id, user_id, company_id=tenant_company_id)
 
         if success:
             return {"success": True, "message": "Search history deleted successfully"}
@@ -12368,8 +12370,8 @@ async def delete_search_history(request: Request, search_id: int, user: dict = D
     except HTTPException:
         raise
     except Exception as e:
-        print(f"❌ Error deleting search history: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete search history: {str(e)}")
+        logger.warning("Could not delete search history: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to delete search history") from None
 
 @app.get("/api/download-resume")
 async def download_resume(file_path: str, user: dict = Depends(require_auth)):

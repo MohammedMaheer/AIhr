@@ -1,0 +1,16 @@
+[Unit]
+Description=SmartHR incremental Outlook CV ingestion
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/smarthr/mailbox
+ExecStart=/usr/bin/python3 -B /opt/smarthr/mailbox/schedule.py
+TimeoutStartSec=130min
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/smarthr-mailbox
+NoNewPrivileges=true

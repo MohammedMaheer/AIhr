@@ -326,7 +326,8 @@ def _criteria_sql_where(criteria) -> tuple[str, list[Any]]:
     params: list[Any] = []
 
     if criteria.min_years is not None:
-        clauses.append("candidate_years IS NOT NULL AND candidate_years >= %s")
+        comparator = ">" if criteria.min_years_exclusive else ">="
+        clauses.append(f"candidate_years IS NOT NULL AND candidate_years {comparator} %s")
         params.append(criteria.min_years)
     if criteria.max_years is not None:
         comparator = "<" if criteria.max_years_exclusive else "<="
@@ -387,8 +388,9 @@ def _row_tuple_to_dict(r) -> Dict[str, Any]:
 
 
 def _rank_rows(rows: list[Dict[str, Any]], query: str, page_size: int,
-               criteria_query=None) -> list[Dict[str, Any]]:
-    criteria = parse_search_criteria(query if criteria_query is None else criteria_query)
+               criteria_query=None, *, criteria=None) -> list[Dict[str, Any]]:
+    if criteria is None:
+        criteria = parse_search_criteria(query if criteria_query is None else criteria_query)
     if criteria.is_empty():
         if any(row.get('email_context_match') for row in rows):
             for row in rows:
@@ -837,7 +839,7 @@ def _vector_search(query: str, page_size: int = 10,
                 light_rows = _add_email_context_rows(cur, light_rows, query=query, qvec=qvec,
                     scope_sql=email_scope_sql, scope_params=email_scope_params, limit=pool_size,
                     email_query=email_context_query)
-                return _rank_rows(light_rows, query, int(page_size or 10), criteria_query=criteria_query)
+                return _rank_rows(light_rows, query, int(page_size or 10), criteria=criteria)
 
             # Cosine distance uses the HNSW vector_cosine_ops index. In
             # advanced mode we pull a deeper semantic pool, add full-text rank
@@ -914,7 +916,7 @@ def _vector_search(query: str, page_size: int = 10,
                 row_dicts = _add_email_context_rows(cur, row_dicts, query=query, qvec=qvec,
                     scope_sql=email_scope_sql, scope_params=email_scope_params, limit=pool_size,
                     email_query=email_context_query)
-        return _rank_rows(row_dicts, query, int(page_size or 10), criteria_query=criteria_query)
+        return _rank_rows(row_dicts, query, int(page_size or 10), criteria=criteria)
     finally:
         conn.rollback()
         pool.putconn(conn)

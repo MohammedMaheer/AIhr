@@ -175,6 +175,33 @@ def state_db(queue_db):
     return db,ids
 
 
+def test_verified_requirements_survive_database_and_report_round_trip(state_db):
+    db, _ = state_db
+    with db.get_cursor() as (cur, _):
+        cur.execute('ALTER TABLE search_results ADD COLUMN created_at TIMESTAMP DEFAULT NOW()')
+    search = db.save_search_history('Required skills: SQL', 'Analyst', 2, 7, 1)
+    decision = {'evaluated': True, 'matches': [{'criterion': 'skill', 'required': 'sql',
+                                               'candidate': 'found'}], 'misses': []}
+    analysis = {'match_score': 85, 'hr_scorecard': {'candidate_overview': {'name': 'Example'}}}
+    db.save_search_results(search, [
+        {'file_path': 'first.pdf', 'gemini_analysis': analysis, 'criteria_match': decision},
+        {'file_path': 'second.pdf', 'gemini_analysis': dict(analysis, _search_criteria_snapshot=decision)},
+    ], 1, 7)
+    assert '_search_criteria_snapshot' not in analysis
+    assert db.get_search_results(search, company_id=2) == []
+    user = {'id': 7, 'user_type': 'tenant_user', 'company': {'company_id': 1}}
+    task = {'user_id': 7, 'company_id': 1, 'status': 'completed', 'progress': {'search_id': search}}
+    with patch.object(main, 'get_db_manager', return_value=db), patch.object(db, 'get_task_status', return_value=task):
+        live = asyncio.run(main.get_hr_scorecard_task_results('qa', user))
+        saved = asyncio.run(main.get_saved_search_results(search, user))
+    for page in [live, saved]:
+        first, second = page['results']
+        assert first['file_path'] == 'first.pdf'
+        assert first['criteria_match'] == decision
+        assert first['gemini_analysis'] == analysis
+        assert second['criteria_match'] is None
+
+
 def test_postgres_candidate_actions_are_exclusive_under_concurrent_writes(state_db):
     from concurrent.futures import ThreadPoolExecutor
     db,ids=state_db

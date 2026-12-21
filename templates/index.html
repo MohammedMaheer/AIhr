@@ -100,7 +100,8 @@
     </style>
 </head>
 
-<body class="bg-gradient-to-br from-slate-50 to-blue-50 font-inter antialiased">
+<body class="recruiter-colors font-inter antialiased">
+    <div class="brand-current" aria-hidden="true"></div>
     <button type="button" id="skip-content" class="skip-content">Skip to main content</button>
     <div class="flex h-screen" id="app-shell">
         <!-- Sidebar -->
@@ -233,6 +234,7 @@
                             <!-- <a href="/dashboard" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
                                 <i class="fas fa-tachometer-alt mr-2"></i>Dashboard
                             </a> -->
+                            <label class="motion-choice"><input type="checkbox" checked> Background motion</label>
                             <a href="#" onclick="logout()"
                                 class="block px-4 py-2 text-sm text-red-600 hover:bg-gray-100">
                                 <i class="fas fa-sign-out-alt mr-2"></i>Logout

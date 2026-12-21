@@ -20,11 +20,16 @@ fs.mkdirSync(output,{recursive:true});
   }
   async function close(selector){await page.locator(selector).first().click();await page.waitForFunction(()=>!document.getElementById('app-shell').inert);}
   await page.goto(base+'/login',{waitUntil:'networkidle'});
+  assert.equal(await page.locator('.motion-choice').isVisible(),false);
+  assert.equal(await page.locator('.brand-current').evaluate(el=>getComputedStyle(el,'::before').animationName),'none');
   await shot('login');
   await page.goto(base+'/#/searchResumes',{waitUntil:'networkidle'});
   await page.route('**/api/hr-scorecard-search', route => route.fulfill({json:{
     has_strict_criteria:true, results:[{id:1,file_path:'selected/exact.pdf',
-      gemini_analysis:{success:true,match_score:92,hr_scorecard:{candidate_overview:{name:'Fictional Designer'}}}}]}}));
+      criteria_match:{evaluated:true,misses:[],matches:[
+        {criterion:'skill',required:'Figma',candidate:'found'},
+        {criterion:'experience_years',required:'>= 5',candidate:'6'}]},
+      gemini_analysis:{success:true,match_score:92,hr_scorecard:{candidate_overview:{name:'Fictional Designer',experience_years:6,location:'Dubai'}}}}]}}));
   const related = {file_name:'Design portfolio.pdf',file_path:'gs://fixture/selected/related.pdf',
       experience_years:3,location:'Dubai',matched_criteria:[{criterion:'skill',required:'Figma'}],
       unmet_criteria:[{criterion:'experience_years',required:'>= 5'}]};
@@ -33,6 +38,9 @@ fs.mkdirSync(output,{recursive:true});
   await page.locator('#chat-input').fill('Designer with 5+ years. Required skills: Figma');
   await page.locator('#send-button').click();
   await page.locator('.match-switch button:last-child span',{hasText:'1'}).waitFor();
+  await page.locator('.match-reasons summary').click();
+  assert.match(await page.locator('.match-reasons').innerText(),/At least 5 years/);
+  assert.match(await page.locator('.match-reasons').innerText(),/Scorecard: 6 years/);
   await shot('strict-results');
   await page.locator('.match-switch button:last-child').click();
   assert.equal(await page.locator('#similar-panel .similar-candidates-list > li').count(),1);
@@ -40,6 +48,7 @@ fs.mkdirSync(output,{recursive:true});
   assert.match(await page.locator('#similar-panel').innerText(),/Not exact matches/);
   await shot('similar-results');
   await page.locator('.match-switch button:first-child').click();
+  assert(await page.locator('.match-reasons').evaluate(el=>el.open));
   assert.equal(await page.locator('.professional-resume-card').getAttribute('data-search-result-id'),'1');
   assert.equal(await page.locator('#candidate-count').textContent(),'1 result');
   await page.unroute('**/api/hr-scorecard-search');

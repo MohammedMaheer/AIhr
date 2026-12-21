@@ -23,9 +23,9 @@
     function requirement(item) {
         const labels = {skill:'Skill', location:'Location', experience_years:'Experience', language:'Language'};
         let required = String(item.required ?? '').slice(0, 200);
-        const years = item.criterion === 'experience_years' && required.match(/^(>=|<=|<)\s*(\d+(?:\.\d+)?)$/);
+        const years = item.criterion === 'experience_years' && required.match(/^(>=|<=|<|>)\s*(\d+(?:\.\d+)?)$/);
         if (years) {
-            const prefix = {'>=':'At least', '<=':'At most', '<':'Under'}[years[1]];
+            const prefix = {'>=':'At least', '<=':'At most', '<':'Under', '>':'More than'}[years[1]];
             required = prefix + ' ' + years[2] + (Number(years[2]) === 1 ? ' year' : ' years');
         }
         return (labels[item.criterion] || 'Requirement') + ': ' + required;
@@ -202,5 +202,5 @@
         load();
     }
 
-    window.SimilarCandidates = {offer, supplement, reset};
+    window.SimilarCandidates = {offer, supplement, reset, requirement};
 })();

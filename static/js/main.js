@@ -596,7 +596,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     <!-- Search Input -->
                     <div class="w-full max-w-3xl mb-8">
                         <div class="relative">
-                            <input type="text" id="chat-input" aria-label="Candidate search requirements" class="w-full px-6 py-4 text-base border border-gray-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent shadow-sm" placeholder="Describe your ideal candidate or job requirements...">
+                            <input type="text" id="chat-input" aria-label="Candidate search requirements" class="w-full px-6 py-4 text-base border border-gray-300 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent shadow-sm" placeholder="Role and skills...">
                             <input type="file" id="jd-upload-input" accept=".pdf,.doc,.docx,.txt" class="hidden">
                             <div class="absolute right-3 top-1/2 transform -translate-y-1/2 flex items-center space-x-2">
                                 <button id="jd-upload-button" type="button" aria-label="Upload job description" title="Upload Job Description (PDF, DOCX, or TXT)" class="p-2 text-gray-400 hover:text-blue-600 transition-colors">
@@ -2488,8 +2488,12 @@ document.addEventListener('DOMContentLoaded', function () {
             const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML;
         });
         const items = [];
-        for (const m of (cm.matches || [])) {
-            items.push(`<span class="criteria-badge criteria-badge-match" title="matches required ${esc(m.criterion)}">✓ ${esc(m.required)}</span>`);
+        const matches = Array.isArray(cm.matches) ? cm.matches : [];
+        for (const m of matches.slice(0, 2)) {
+            items.push(`<span class="criteria-badge criteria-badge-match">✓ ${esc(m.required)}</span>`);
+        }
+        if (matches.length > 2) {
+            items.push(`<span class="criteria-badge criteria-badge-match">+${matches.length - 2}</span>`);
         }
         for (const m of (cm.misses || [])) {
             const pen = (m && typeof m.penalty === 'number') ? m.penalty : 25;
@@ -2499,6 +2503,22 @@ document.addEventListener('DOMContentLoaded', function () {
         return `<div class="criteria-badges">${items.join('')}</div>`;
     };
     const renderCriteriaBadges = window.renderCriteriaBadges;
+
+    function matchReasons(decision, escape) {
+        if (!decision?.evaluated || decision.misses?.length || !Array.isArray(decision.matches) ||
+            !decision.matches.length || !window.SimilarCandidates?.requirement) return '';
+        const rows = decision.matches.map(item => {
+            const label = window.SimilarCandidates.requirement(item);
+            const value = item.candidate;
+            let evidence = '';
+            if (value && value !== 'found' && value !== 'match') {
+                const unit = item.criterion === 'experience_years' ? (Number(value) === 1 ? ' year' : ' years') : '';
+                evidence = `<small>Scorecard: ${escape(value)}${unit}</small>`;
+            }
+            return `<li><i class="fas fa-check" aria-hidden="true"></i><span>${escape(label)}</span>${evidence}</li>`;
+        });
+        return `<details class="match-reasons"><summary>Matched requirements (${rows.length})</summary><ul>${rows.join('')}</ul></details>`;
+    }
 
     // Function to select a candidate and show their details
     // Make selectCandidate available globally
@@ -2751,6 +2771,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 <!-- Professional Card Body -->
                 <div class="professional-card-body">
                     ${identityOnly ? '' : `
+                    ${matchReasons(candidate.criteria_match, esc)}
                     <!-- AI Analysis Section -->
                     <div class="professional-section">
                         <h2 class="professional-section-title">

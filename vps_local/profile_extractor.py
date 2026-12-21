@@ -403,10 +403,13 @@ def profile_from_row(row: dict[str, Any], required_skills: Optional[list[str]] =
     # Indexed skills are a partial vocabulary, not proof that a CV lacks a skill.
     # Supplement only explicit query terms; the full scorecard still verifies fit.
     if text and required_skills:
-        profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + [
+        indexed = set(profile["candidate_skills"])
+        extra = [
             skill for skill in required_skills
-            if re.search(_skill_pattern(skill), text, re.IGNORECASE)
-        ])
+            if skill not in indexed and re.search(_skill_pattern(skill), text, re.IGNORECASE)
+        ]
+        if extra:
+            profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + extra)
     return profile
 
 

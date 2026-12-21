@@ -1,3 +1,48 @@
+/* One clipped, composited layer behind the work surface. No per-frame script or blur. */
+body.recruiter-colors { isolation: isolate; background: #f6f9ff; }
+.brand-current {
+    position: fixed; inset: 0; overflow: hidden; pointer-events: none; z-index: -1;
+    background: linear-gradient(160deg, #e6f0ff, #fff 66%, #e6fbf3);
+}
+.brand-current::before {
+    content: ""; position: absolute; inset: -16% -23%;
+    background:
+        linear-gradient(22deg, #ff8464 6%, #ffc250 23%, transparent 49%),
+        linear-gradient(148deg, #3752da 11%, transparent 45%, #68d39d 80%),
+        linear-gradient(70deg, #ffe37b, #f4f8ff 36%, #779ffc 63%, #1daac8);
+    opacity: .23;
+}
+.sign-in .brand-current::before { opacity: .89; }
+.sign-in .brand-current::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(100deg, transparent 2%, #ffffffa6 38%, #ffffffc2 56%, transparent 96%);
+}
+.motion-choice {
+    display: flex; align-items: center; gap: 8px; min-height: 40px;
+    padding: 6px 16px; font-size: 13px; color: #2a3a55; cursor: pointer;
+}
+.motion-choice input { accent-color: #2255cc; width: 15px; height: 15px; }
+.sign-in .motion-choice { justify-content: center; font-size: 12px; }
+@keyframes brand-drift {
+    0% { transform: translate3d(-13%, -9%, 0); }
+    55% { transform: translate3d(12%, 6%, 0); }
+    100% { transform: translate3d(-3%, 11%, 0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .brand-current::before { animation: brand-drift 18s ease-in-out infinite alternate; }
+    body:has(.motion-choice input:not(:checked)) .brand-current::before,
+    body:has(.workspace-overlay, .outreach-overlay) .brand-current::before { animation-play-state: paused; }
+}
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+    .motion-choice { display: none; }
+    .brand-current::before { animation: none; }
+}
+@media (max-width: 600px) {
+    .sign-in .brand-current::before { opacity: .67; }
+    .sign-in .brand-current::after { background: linear-gradient(120deg, #fff2, #fff9, #fff4); }
+}
+@media print { .brand-current, .motion-choice { display: none; } }
+
 .app-notifications {
     position: fixed; top: max(12px, env(safe-area-inset-top)); right: 12px; z-index: 200;
     display: flex; flex-direction: column; gap: 8px; width: min(380px, calc(100vw - 24px));

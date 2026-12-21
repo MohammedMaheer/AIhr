@@ -544,8 +544,17 @@ class DatabaseManager:
         """Save all search results for a given search"""
         with (self.get_cursor() if cursor is None else nullcontext((cursor, None))) as (cursor, conn):
             for result in results:
-                # Extract data from result
-                gemini_analysis = result.get('gemini_analysis', {})
+                # Keep the original decision with this report, not in the reusable
+                # model response. Older reports have no verified requirement snapshot.
+                gemini_analysis = dict(result.get('gemini_analysis') or {})
+                gemini_analysis.pop('_search_criteria_snapshot', None)
+                decision = result.get('criteria_match')
+                if isinstance(decision, dict) and decision.get('evaluated') is True:
+                    gemini_analysis['_search_criteria_snapshot'] = {
+                        'evaluated': True,
+                        'matches': decision.get('matches') or [],
+                        'misses': decision.get('misses') or [],
+                    }
                 hr_scorecard = gemini_analysis.get('hr_scorecard') or gemini_analysis.get('analysis_json', {})
                 candidate_overview = hr_scorecard.get('candidate_overview', {})
 
@@ -734,10 +743,15 @@ class DatabaseManager:
                 JOIN search_history sh ON sh.id = sr.search_id
                 WHERE sr.search_id = %s
                 {company_filter}
-                ORDER BY sr.match_score DESC
+                ORDER BY sr.match_score DESC, sr.id ASC
             """, params)
 
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+            for row in rows:
+                analysis = row.get('gemini_analysis')
+                if isinstance(analysis, dict) and '_search_criteria_snapshot' in analysis:
+                    row['criteria_match'] = analysis.pop('_search_criteria_snapshot')
+            return rows
 
     def save_candidate_action(self, search_result_id, candidate_name, action_type,
                             action_status=True, comments=None, user_id=None, company_id=None):

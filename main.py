@@ -10109,6 +10109,7 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                 normalized_results.append({
                     'id': str(row_dict['id']),
                     'document_name': row_dict.get('candidate_name') or 'Candidate',
+                    'criteria_match': row_dict.get('criteria_match'),
                     'file_path': row_dict.get('file_path'),
                     'gemini_analysis': gemini_analysis,
                     'analysis_type': 'candidate_name_match' if gemini_analysis.get('scorecard_type') == 'candidate_name_match'
@@ -11373,6 +11374,7 @@ async def get_saved_search_results(search_id: int, user: dict = Depends(require_
             formatted_result = {
                 "id": str(result['id']),
                 "document_name": result['candidate_name'],
+                "criteria_match": result.get('criteria_match'),
                 "relevance_score": 0.0,
                 "file_path": result['file_path'],
                 "gemini_analysis": result['gemini_analysis'],

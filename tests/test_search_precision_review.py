@@ -186,3 +186,59 @@ def test_profile_preserves_wrapped_and_direct_overview(wrapper):
     profile = profile_from_analysis({wrapper: data} if wrapper else data)
     assert profile["candidate_years"] == 3
     assert "java" in profile["candidate_skills"]
+
+
+@pytest.mark.parametrize("phrase,exclusive", [
+    ("over 5 years", True), ("more than five years", True),
+    ("> 5 years", True), ("greater than 5 years", True),
+    (">= 5 years", False), ("5+ years", False), ("minimum five years", False),
+])
+def test_experience_lower_bound_agrees_across_search_stages(phrase, exclusive):
+    from vps_local.discovery_shim import _criteria_sql_where
+    criteria = parse_search_criteria(phrase)
+    assert criteria.min_years == 5 and criteria.min_years_exclusive is exclusive
+    sql, values = _criteria_sql_where(criteria)
+    assert ("candidate_years > %s" if exclusive else "candidate_years >= %s") in sql
+    assert values == [5]
+    for years, eligible in [(4.9, False), (5, not exclusive), (5.1, True)]:
+        _, status = evaluate_profile({"candidate_years": years}, criteria)
+        assert (status == 'exact') is eligible
+        ev = evaluate_criteria({"candidate_overview": {"experience_years": years}}, criteria)
+        assert bool(ev["misses"]) != eligible
+
+
+@pytest.mark.parametrize("clause", [
+    "Python, SQL, AWS preferred", "Python and SQL, AWS is a plus",
+    "Python and SQL and AWS preferred", "Python, AWS optional, SQL",
+    "Python, SQL, Power BI nice-to-have",
+])
+def test_optional_skills_do_not_exclude_otherwise_exact_candidates(clause):
+    criteria = parse_search_criteria("Required skills: " + clause + ".")
+    assert criteria.required_skills == ["python", "sql"]
+    for skills, passed in [(["Python", "SQL"], True), (["Python", "AWS"], False)]:
+        _, status = evaluate_profile({"candidate_skills": skills}, criteria)
+        assert (status == 'exact') is passed
+
+
+def test_optional_tail_keeps_boolean_groups_and_ceiling():
+    query = "No more than 5 years. Required skills: (Java or Python) and SQL, AWS preferred."
+    criteria = parse_search_criteria(query)
+    assert criteria.min_years is None and criteria.max_years == 5
+    for skills, passed in [(["Java", "SQL"], True), (["Python", "SQL"], True), (["AWS", "SQL"], False)]:
+        _, status = evaluate_profile({"candidate_skills": skills, "candidate_years": 5}, criteria)
+        assert (status == 'exact') is passed
+
+
+def test_prefilter_reuses_criteria_and_only_scans_for_unindexed_skills(monkeypatch):
+    from unittest.mock import Mock
+    from vps_local import discovery_shim, profile_extractor
+
+    terms = Mock(wraps=profile_extractor._skill_pattern)
+    monkeypatch.setattr(profile_extractor, '_skill_pattern', terms)
+    parser = Mock(side_effect=AssertionError('Reparsed criteria'))
+    monkeypatch.setattr(discovery_shim, 'parse_search_criteria', parser)
+    criteria = parse_search_criteria('Required skills: Python and SQL')
+    rows = [{'id': 'one', 'candidate_skills': ['Python'], 'text': 'PostgreSQL'}]
+    results = discovery_shim._rank_rows(rows, 'analyst', 1, criteria=criteria)
+    assert results[0]['criteria_profile_status'] == 'exact'
+    terms.assert_called_once_with('sql')

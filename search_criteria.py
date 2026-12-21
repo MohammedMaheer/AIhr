@@ -174,6 +174,7 @@ class SearchCriteria:
     language_expression: Optional[dict] = None
     skill_expression: Optional[dict] = None
     max_years_exclusive: bool = False
+    min_years_exclusive: bool = False
 
     def is_empty(self) -> bool:
         return (self.min_years is None
@@ -470,6 +471,10 @@ def parse_search_criteria(query: str) -> SearchCriteria:
                 if m:
                     try:
                         crit.min_years = float(m.group(1))
+                        crit.min_years_exclusive = bool(re.search(
+                            r"(?:\b(?:more\s+than|over|greater\s+than)|>)\s*$",
+                            q_for_years[:m.start(1)], re.I,
+                        ))
                         break
                     except (TypeError, ValueError):
                         pass
@@ -540,8 +545,9 @@ def parse_search_criteria(query: str) -> SearchCriteria:
         )
 
     # Required skills.
-    crit.required_skills = _extract_required_skills(query)
-    crit.skill_expression = _requirement_expression(_skill_chunks(query), _skill_term)
+    chunks = _skill_chunks(query)
+    crit.required_skills = _extract_required_skills(chunks)
+    crit.skill_expression = _requirement_expression(chunks, _skill_term)
 
     return crit
 
@@ -599,8 +605,16 @@ def _skill_chunks(query):
     chunks=[]
     for pattern in _SKILL_PATTERNS:
         for match in re.finditer(pattern,query,re.IGNORECASE):
-            chunks.append(re.split(r'\b(?:located|based|in\s+\w+|with\s+\d|who|that|years?|yrs?)\b',
-                                   match[1],maxsplit=1,flags=re.IGNORECASE)[0])
+            chunk = re.split(r'\b(?:located|based|in\s+\w+|with\s+\d|who|that|years?|yrs?)\b',
+                             match[1],maxsplit=1,flags=re.IGNORECASE)[0]
+            # Do not turn "AWS preferred" or "React is a plus" into a
+            # required literal. Preserve the preceding AND/OR expression.
+            chunk = re.sub(
+                r'(?:^|,|\band\b)\s*(?:and\s+)?(?:(?!(?:and|or)\b)[\w+#./-]+\s+){1,5}'
+                r'(?:preferred|optional|a\s+plus|nice[- ]to[- ]have)\s*(?=,|$)',
+                '', chunk, flags=re.I,
+            )
+            chunks.append(chunk)
     return chunks
 
 
@@ -621,14 +635,14 @@ def _requirement_expression(chunks, normalize):
     return expressions[0] if len(expressions)==1 else {'op':'all','items':expressions}
 
 
-def _extract_required_skills(query: str) -> list[str]:
+def _extract_required_skills(chunks: list[str]) -> list[str]:
     """Pull explicit hard-required skill tokens from must-have phrasings.
     Returns a deduplicated, lower-cased list. Conservative: skill chunks
     that look like English filler are dropped.
     """
     found: list[str] = []
     seen: set[str] = set()
-    for chunk in _skill_chunks(query):
+    for chunk in chunks:
         for raw in re.split(r'[,;/&()]|\band\b|\bor\b|\bplus\b',chunk,flags=re.IGNORECASE):
             tok=_skill_term(raw)
             if tok and tok not in seen:
@@ -912,34 +926,35 @@ def evaluate_criteria(analysis: dict, criteria: SearchCriteria) -> dict:
         out["evaluated"] = False
         return out
 
-    if criteria.min_years is not None:
+    if criteria.min_years is not None or criteria.max_years is not None:
         cy = _extract_candidate_years(analysis)
+    if criteria.min_years is not None:
+        floor = f"{'>' if criteria.min_years_exclusive else '>='} {criteria.min_years:g}"
         if cy is None:
             out["misses"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years:g}",
+                "required": floor,
                 "candidate": "unknown",
                 "penalty": PENALTY_PER_MISS,
             })
-        elif cy + 0.001 < criteria.min_years:
+        elif (cy <= criteria.min_years if criteria.min_years_exclusive else cy + 0.001 < criteria.min_years):
             gap = max(0.0, criteria.min_years - cy)
             yp = min(PENALTY_YEARS_MAX, int(round(gap * PENALTY_YEARS_PER_YEAR)))
             yp = max(yp, PENALTY_PER_MISS // 2)  # floor so 0.5y gap still stings
             out["misses"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years:g}",
+                "required": floor,
                 "candidate": f"{cy:g}",
                 "penalty": yp,
             })
         else:
             out["matches"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years:g}",
+                "required": floor,
                 "candidate": f"{cy:g}",
             })
 
     if criteria.max_years is not None:
-        cy = _extract_candidate_years(analysis)
         ceiling = f"{'<' if criteria.max_years_exclusive else '<='} {criteria.max_years:g}"
         if cy is None:
             # Don't penalise twice for unknown years if min already did.

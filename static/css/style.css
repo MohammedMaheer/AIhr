@@ -31,6 +31,30 @@ body {
 #app-navigation .nav-link.active > div:first-child i { color: #1749b4; }
 #app-navigation .nav-link:focus-visible { outline: 2px solid #1749b4; outline-offset: 2px; }
 #userMenu > button { min-width: 36px; min-height: 36px; }
+.recruiter-colors #main-content { background: linear-gradient(180deg, #ffffff21, #f8fbffb5 65%); }
+.recruiter-colors #user-dashboard { background: transparent; }
+.recruiter-colors .candidate-search-workspace { background: linear-gradient(170deg, #fffc, #ffffff75); border-radius: 8px; }
+.recruiter-colors #chat-interface { background: transparent; }
+.recruiter-colors #chat-input::placeholder, .recruiter-colors #bottom-chat-input::placeholder { color: #66748b; }
+.recruiter-colors .dashboard-library-metrics { border-color: #52648038; }
+.recruiter-colors .dashboard-library-metrics button { color: #364965; }
+#app-navigation .nav-link > div:first-child { flex-shrink: 0; }
+#app-navigation .nav-link:not(.active) .text-gray-400 { color: #637086; }
+#app-navigation .nav-link:not(.active) > div:first-child { background: var(--nav-bg, #edf2fa); }
+#app-navigation .nav-link:not(.active) > div:first-child i { color: var(--nav-color, #435576); }
+#dashboard-link, #search-resumes-link { --nav-bg: #e4edff; --nav-color: #2554c7; }
+#upload-files-link, #job-applications-link { --nav-bg: #dff7ef; --nav-color: #08755e; }
+#resume-library-link { --nav-bg: #fff2d8; --nav-color: #a05602; }
+#history-link, #jd-builder-link { --nav-bg: #efeaff; --nav-color: #7044bc; }
+#administration-link { --nav-bg: #ffe8e4; --nav-color: #b33e31; }
+.recruiter-colors .dashboard-status-grid > [role="button"] {
+    background: linear-gradient(165deg, var(--status-tint), white 60%);
+    border-color: #fff; box-shadow: 0 2px 9px #19437612, inset 0 0 0 1px #203d6412;
+}
+.dashboard-status-grid > :nth-child(1) { --status-tint: #e7fcf4; }
+.dashboard-status-grid > :nth-child(2) { --status-tint: #fff0ed; }
+.dashboard-status-grid > :nth-child(3) { --status-tint: #fff7dc; }
+.dashboard-status-grid > :nth-child(4) { --status-tint: #e9f2ff; }
 
 .nav-link:not(.active):hover {
     transform: translateX(2px);
@@ -1888,6 +1912,8 @@ button, input, .glass {
 }
 
 .criteria-badge {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     display: inline-block;
     padding: 1px 6px;
     font-size: 10px;
@@ -1903,6 +1929,16 @@ button, input, .glass {
     color: #047857;
     border-color: #a7f3d0;
 }
+
+.match-reasons {
+    border-bottom: 1px solid #dfe8ee; padding-bottom: 12px; margin-bottom: 18px;
+    color: #314057; font-size: 13px; overflow-wrap: anywhere;
+}
+.match-reasons summary { cursor: pointer; color: #125f51; font-weight: 600; padding: 8px 0; }
+.match-reasons summary:focus-visible { outline: 2px solid #245aca; outline-offset: 2px; }
+.match-reasons li { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; flex-wrap: wrap; }
+.match-reasons li i { color: #168665; }
+.match-reasons li small { font-size: 12px; color: #536279; }
 
 .criteria-badge-miss {
     background-color: #fef2f2;

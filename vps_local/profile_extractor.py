@@ -23,6 +23,7 @@ from search_criteria import (
     _parse_years_string,
     _skill_pattern,
     _extract_candidate_years,
+    _scorecard_data,
     evaluate_criteria,
     uncertain_language,
 )
@@ -230,8 +231,10 @@ def extract_languages_from_text(text: str) -> list[str]:
 
 def extract_location_from_text(text: str) -> str:
     head = (text or "")[:5000]
+    head = re.sub(r"\b(?:preferred|desired|target|job)\s+locations?\s*[:\-][^\n;]*?(?=\bcurrent\s+location\b|[\n;]|$)", " ", head, flags=re.I)
     for pat in (
-        r"\b(?:current\s+)?location\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\bcurrent\s+location\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\blocation\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
         r"\b(?:address|residence)\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
         r"\b(?:based\s+in|located\s+in|residing\s+in)\b\s*[:\-]?\s*([A-Za-z][A-Za-z .,\-]{2,80})",
     ):
@@ -241,7 +244,7 @@ def extract_location_from_text(text: str) -> str:
             if loc:
                 return loc
 
-    contact = extract_contact_city(text)
+    contact = extract_contact_city(head)
     if contact:
         return contact
 
@@ -257,13 +260,17 @@ def extract_location_from_text(text: str) -> str:
 def extract_years_from_text(text: str) -> Optional[float]:
     lower = (text or "").lower()
     candidates: list[float] = []
-    for m in re.finditer(r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b", lower):
+    for m in re.finditer(r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b(?:\s+(\d{1,2})\s*months?\b)?", lower):
+        if re.search(r"\baged?\s*[:\-]?\s*$", lower[max(0, m.start()-30):m.start()]) or re.match(r"\s+old\b", lower[m.end():m.end()+24]):
+            continue
         start, end = max(0, m.start() - 60), min(len(lower), m.end() + 60)
         context = lower[start:end]
         if not re.search(r"experience|professional|work|career|employment|exp", context):
             continue
         try:
             val = float(m.group(1))
+            if m.group(2) and int(m.group(2)) < 12:
+                val += int(m.group(2)) / 12
         except ValueError:
             continue
         if 0 <= val <= 45:
@@ -299,8 +306,7 @@ def _scorecard_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
             return {}
     if not isinstance(gemini_analysis, dict):
         return {}
-    sc = gemini_analysis.get("hr_scorecard") or gemini_analysis.get("scorecard") or {}
-    return sc if isinstance(sc, dict) else {}
+    return _scorecard_data(gemini_analysis)
 
 
 def profile_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
@@ -335,7 +341,7 @@ def profile_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
         for key in (
             "skills", "key_skills", "primary_skills", "technical_skills",
             "core_skills", "skills_matched", "matched_skills", "tools",
-            "tools_technologies", "technologies", "tech_stack",
+            "tools_technologies", "tools_and_technologies", "technologies", "tech_stack",
             "programming_languages", "frameworks", "matched_keywords",
             "keywords",
         ):
@@ -387,14 +393,15 @@ def profile_from_row(row: dict[str, Any], required_skills: Optional[list[str]] =
         "candidate_skills": _dedupe(list(row.get("candidate_skills") or [])),
         "profile_source": row.get("profile_source") or "",
     }
+    text = row.get("text") or row.get("extracted_text") or ""
     if not any(profile.get(k) for k in ("candidate_years", "candidate_location", "candidate_languages", "candidate_skills")):
-        profile = profile_from_text(row.get("text") or "", source="text_runtime")
-    contact_city = extract_contact_city(row.get('text') or row.get('extracted_text') or '')
+        profile = merge_profiles(profile, profile_from_text(text, source="text_runtime"))
+    contact_city = (extract_location_from_text(text) if re.search(r"\bcurrent\s+location\s*[:\-]", text[:5000], re.I)
+                    else extract_contact_city(text))
     if contact_city and not _location_match(contact_city, profile['candidate_location']):
         profile['candidate_location'] = contact_city
     # Indexed skills are a partial vocabulary, not proof that a CV lacks a skill.
     # Supplement only explicit query terms; the full scorecard still verifies fit.
-    text = row.get("text") or ""
     if text and required_skills:
         profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + [
             skill for skill in required_skills

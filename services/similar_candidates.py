@@ -1,4 +1,4 @@
-"""Opt-in, local-only suggestions; never substitute them for verified exact results."""
+"""Local-only suggestions; never substitute them for verified exact results."""
 import math
 import re
 import threading
@@ -9,19 +9,21 @@ from vps_local.profile_extractor import profile_from_row, profile_to_analysis
 
 _slots = threading.BoundedSemaphore(2)
 
-def search(query, count, tenant_filter, folders, filters):
+def search(query, count, tenant_filter, folders, filters, *, near_only=False):
     if not _slots.acquire(blocking=False):
         raise RuntimeError('Similar profile search is busy')
     try:
-        return _search(query, count, tenant_filter, folders, filters)
+        return _search(query, count, tenant_filter, folders, filters, near_only=near_only)
     finally:
         _slots.release()
 
 
-def _search(query, count, tenant_filter, folders, filters):
+def _search(query, count, tenant_filter, folders, filters, *, near_only=False):
     from vps_local.discovery_shim import _vector_search
 
     criteria = parse_search_criteria(query)
+    if near_only and criteria.is_empty():
+        return []
     # Only this explicit preview bypasses qualification preselection. SQL still
     # applies the unchanged tenant/folder/tag/date scope before vector ranking.
     pool = _vector_search(query, min(100, max(count * 5, 25)), tenant_filter,
@@ -41,6 +43,14 @@ def _search(query, count, tenant_filter, folders, filters):
         similarity = float(row.get('score') or 0)
         if not math.isfinite(similarity):
             similarity = 0
+        if near_only:
+            # A supplemental result needs evidence on both sides: an actual
+            # gap and a shared skill or role, not just a shared city or tenure.
+            if not misses or similarity <= 0:
+                continue
+            matched_skill = any(m['criterion'] == 'skill' for m in evaluation['matches'])
+            if not matched_skill and not _shared_role(query, row.get('text') or ''):
+                continue
         years = profile.get('candidate_years')
         distance = 0
         if criteria.min_years is not None or criteria.max_years is not None:
@@ -68,3 +78,29 @@ def _search(query, count, tenant_filter, folders, filters):
     for result in results:
         result.pop('_rank')
     return results
+
+
+_ROLE_TERMS = re.compile(
+    r'(?:(?P<domain>\b[\w+#./-]+)\s+)?\b(?P<title>developer|engineer|analyst|designer|architect|consultant|recruiter|accountant|'
+    r'specialist|technician|manager|coordinator|administrator|nurse|auditor|scientist|'
+    r'programmer|marketer|teacher|officer|supervisor|director|pharmacist|lawyer|assistant)s?\b',
+    re.I,
+)
+_GENERIC_PREFIXES = frozenset(
+    'a an the for as any hiring seeking need find senior junior lead principal experienced staff '
+    'looking expert certified professional talented mid-level entry-level and or'.split()
+)
+
+
+def _shared_role(query, text):
+    # Keep the specialty with the title. A civil engineer isn't evidence
+    # of network engineering when the required network skills are absent.
+    for match in _ROLE_TERMS.finditer(query):
+        domain = (match['domain'] or '').lower()
+        title = match['title'].lower()
+        prefix = ''
+        if domain and domain not in _GENERIC_PREFIXES and not domain.isnumeric():
+            prefix = re.escape(domain) + r'[\s-]+'
+        if re.search(r'\b' + prefix + title + r's?\b', text, re.I):
+            return True
+    return False

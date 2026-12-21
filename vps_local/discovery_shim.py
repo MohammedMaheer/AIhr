@@ -329,7 +329,8 @@ def _criteria_sql_where(criteria) -> tuple[str, list[Any]]:
         clauses.append("candidate_years IS NOT NULL AND candidate_years >= %s")
         params.append(criteria.min_years)
     if criteria.max_years is not None:
-        clauses.append("candidate_years IS NOT NULL AND candidate_years <= %s")
+        comparator = "<" if criteria.max_years_exclusive else "<="
+        clauses.append(f"candidate_years IS NOT NULL AND candidate_years {comparator} %s")
         params.append(criteria.max_years)
 
     location_terms: list[str] = []
@@ -786,7 +787,8 @@ def _vector_search(query: str, page_size: int = 10,
     scope_params.extend(filtered_params)
     email_scope_sql, email_scope_params = scope_sql, tuple(scope_params)
     source_sql, source_params = 'resume_embeddings', []
-    if folder_filters or resume_filters or profile_preview:
+    scoped_scan = bool(folder_filters or resume_filters or profile_preview)
+    if scoped_scan:
         # Rank the complete selected subset. An ANN index can otherwise filter
         # after its global nearest-neighbour pool and miss eligible folder CVs.
         source_sql = f'(SELECT * FROM resume_embeddings WHERE {scope_sql} OFFSET 0) AS scoped_resumes'
@@ -856,18 +858,23 @@ def _vector_search(query: str, page_size: int = 10,
                 SELECT id, filename, folder, file_size, content_type,
                        extracted_text, text_length,
                        vector_score,
-                       ts_rank_cd(
+                       CASE WHEN %s THEN 0::real ELSE ts_rank_cd(
                            to_tsvector('simple', coalesce(extracted_text, '')),
                            websearch_to_tsquery('simple', %s)
-                       ) AS lexical_score,
+                       ) END AS lexical_score,
                        candidate_years, candidate_location,
                        candidate_languages, candidate_skills, profile_source, storage_bucket
                   FROM semantic
                 """,
-                (_vec_lit(qvec), *source_params, *scope_params, _vec_lit(qvec), int(pool_size), query[:1000]),
+                (_vec_lit(qvec), *source_params, *scope_params, _vec_lit(qvec), int(pool_size),
+                 profile_preview and criteria.is_empty(), query[:1000]),
             )
             rows = cur.fetchall()
-            if not criteria.is_empty():
+            # OFFSET 0 forces the scoped subset to be ranked in full. If it
+            # didn't fill the pool, the supplemental query could only repeat
+            # these IDs. Never assume this for a global approximate scan.
+            exhausted_scope = scoped_scan and len(rows) < pool_size
+            if not criteria.is_empty() and not exhausted_scope:
                 where_sql, where_params = _criteria_sql_where(criteria)
                 supplemental_limit = max(pool_size, page_size * 20)
                 cur.execute(

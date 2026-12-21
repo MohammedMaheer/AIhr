@@ -152,12 +152,11 @@ document.addEventListener('DOMContentLoaded', function () {
     const mainContent = document.getElementById('main-content');
     // const pageTitle = document.getElementById('page-title');
 
-    // Search history storage
+    // Search history storage: reports are server-backed. Don't persist candidate names on shared devices.
     let searchHistory = [];
     try {
-        const saved = JSON.parse(localStorage.getItem('searchHistory') || '[]');
-        if (Array.isArray(saved)) searchHistory = saved;
-    } catch (_) { /* A damaged local cache must not prevent loading server-backed reports. */ }
+        localStorage.removeItem('searchHistory');
+    } catch (_) { /* Browser storage is optional. */ }
     const configuredLimits = window.SMART_HR_LIMITS || {};
     const maxResults = Number.isInteger(configuredLimits.search_results) && configuredLimits.search_results > 0 ? configuredLimits.search_results : 25;
     const emailScanLimit = Number.isInteger(configuredLimits.email_scan) && configuredLimits.email_scan > 0 ? configuredLimits.email_scan : 50;
@@ -654,7 +653,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     <div class="max-w-4xl mx-auto">
                         <div class="search-scope-toolbar"><button type="button" id="result-search-filters" class="workspace-icon-button" aria-label="Search filters" title="Search filters" hidden><i class="fas fa-sliders-h" aria-hidden="true"></i></button><span id="result-search-scope" class="workspace-muted"></span></div>
                         <div class="relative">
-                            <input type="text" id="bottom-chat-input" aria-label="Refine candidate search" class="w-full px-4 py-3 pr-12 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm" placeholder="Ask another question or refine your search...">
+                            <input type="text" id="bottom-chat-input" aria-label="Refine candidate search" class="w-full px-4 py-3 pr-12 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm" placeholder="Refine your search...">
                             <button id="bottom-send-button" aria-label="Search candidates" title="Search candidates" class="absolute right-2 top-1/2 transform -translate-y-1/2 p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors">
                                 <i class="fas fa-paper-plane text-xs"></i>
                             </button>
@@ -1409,8 +1408,10 @@ document.addEventListener('DOMContentLoaded', function () {
             JSON.stringify(window.currentUser || null) === view.identity;
     }
 
-    function renderSearchFailure(container, error) {
+    function renderSearchFailure(container, error, query) {
         if (!container) return;
+        const input = document.getElementById('bottom-chat-input');
+        if (input && !input.value && query) input.value = query;
         const rawMessage = typeof error?.message === 'string' ? error.message : '';
         const limitReached = rawMessage.toLowerCase().includes('maximum search limit');
         const escape = window.escapeHtml || ((value) => {
@@ -1421,7 +1422,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const title = limitReached ? 'Search Limit Reached' : 'Oops! Something went wrong';
         const message = limitReached
             ? rawMessage
-            : 'We encountered an issue while searching for candidates. Our technical team has been notified and will resolve this shortly.';
+            : 'We could not finish this search. Review your query below and try again. If this continues, contact your administrator.';
 
         container.innerHTML = `
             <div class="flex items-center justify-center h-full min-h-[400px]">
@@ -1431,16 +1432,6 @@ document.addEventListener('DOMContentLoaded', function () {
                     </div>
                     <h3 class="text-xl font-semibold text-gray-800 mb-4">${escape(title)}</h3>
                     <p class="text-gray-600 mb-6 leading-relaxed">${escape(message)}</p>
-                    <div class="space-y-3">
-                        <button onclick="location.reload()" class="w-full bg-blue-600 text-white px-6 py-3 rounded-lg hover:bg-blue-700 transition-colors">
-                            <i class="fas fa-refresh mr-2"></i>
-                            Try Again
-                        </button>
-                        <p class="text-sm text-gray-500">
-                            <i class="fas fa-info-circle mr-1"></i>
-                            If the problem persists, our support team will be in touch.
-                        </p>
-                    </div>
                 </div>
             </div>
         `;
@@ -1539,7 +1530,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 
                         const resultsContainerDiv = document.getElementById('results-container');
-                        renderSearchFailure(resultsContainerDiv, error);
+                        renderSearchFailure(resultsContainerDiv, error, message);
 
                         // Log error details for debugging
                         console.error('Search error details:', {
@@ -1626,7 +1617,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 
                     const resultsArea = document.getElementById('results-container');
-                    renderSearchFailure(resultsArea, error);
+                    renderSearchFailure(resultsArea, error, message);
 
                     // Log error details for debugging
                     console.error('Search error details:', {
@@ -1693,12 +1684,16 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Make showLoadingMessage available globally
     window.showLoadingMessage = function () {
+        window.SimilarCandidates?.reset?.();
         const candidateCount = document.getElementById('candidate-count');
         if (candidateCount) {
             candidateCount.textContent = 'Searching...';
             candidateCount.setAttribute('aria-busy', 'true');
         }
         document.getElementById('export-all-btn')?.remove();
+        document.getElementById('criteria-hint')?.remove();
+        document.getElementById('criteria-only-toggle')?.remove();
+        document.getElementById('candidate-list')?.classList.remove('hide-misses');
 
         // Show loading in the candidate list
         const candidateList = document.getElementById('candidate-list');
@@ -2008,6 +2003,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 // Legacy/synchronous path
                 console.debug('HR Scorecard search response received');
                 return {
+                    has_strict_criteria: data.has_strict_criteria === true,
                     results: data.results || [],
                     total_results: data.total_results || 0,
                     query: data.query || '',
@@ -2047,6 +2043,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const timeoutMs = opts.timeoutMs || 17 * 60 * 1000;
         const startedAt = Date.now();
         let pollCount = 0;
+        let checkedSaving = false;
 
         function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
@@ -2111,6 +2108,7 @@ document.addEventListener('DOMContentLoaded', function () {
                             results: data.results || [],
                             total_results: data.total_results || (data.results ? data.results.length : 0),
                             assessment_incomplete: data.assessment_incomplete === true,
+                            has_strict_criteria: data.has_strict_criteria === true,
                             query: data.query || '',
                             job_title: data.job_title || 'Position',
                             search_strategy: data.search_strategy || 'hr_scorecard_comprehensive',
@@ -2136,6 +2134,11 @@ document.addEventListener('DOMContentLoaded', function () {
                     throw new Error('Search is still running. Check Search Reports before starting another search.');
                 }
 
+                // Check once promptly at the final write instead of waiting up to four seconds.
+                if (!fixedIntervalMs && !checkedSaving && status?.progress?.step === 'saving_results') {
+                    checkedSaving = true;
+                    return delay(350).then(loop);
+                }
                 return delay(nextDelay()).then(loop);
             });
         }
@@ -2209,6 +2212,7 @@ document.addEventListener('DOMContentLoaded', function () {
             if (headerEl && !headerEl.querySelector('#export-all-btn') && canExport) {
                 const btn = document.createElement('button');
                 btn.id = 'export-all-btn';
+                btn.setAttribute('aria-label', 'Export all candidate reports');
                 btn.type = 'button';
                 btn.title = 'Export all candidates as a single PDF';
                 btn.innerHTML = '<i class="fas fa-file-export mr-1"></i> Export All';
@@ -2233,7 +2237,7 @@ document.addEventListener('DOMContentLoaded', function () {
             const headerEl2 = document.getElementById('candidate-list-header')
                 || document.querySelector('.candidate-list-header')
                 || document.querySelector('#results-container .results-header');
-            if (headerEl2 && anyCriteria && !headerEl2.querySelector('#criteria-only-toggle')) {
+            if (headerEl2 && anyCriteria && anyMisses && !headerEl2.querySelector('#criteria-only-toggle')) {
                 const tog = document.createElement('label');
                 tog.id = 'criteria-only-toggle';
                 tog.title = 'Hide candidates missing any required criterion';
@@ -2244,10 +2248,11 @@ document.addEventListener('DOMContentLoaded', function () {
                     if (list) list.classList.toggle('hide-misses', e.target.checked);
                 });
                 headerEl2.appendChild(tog);
-                if (!anyMisses) tog.style.opacity = '0.5';
             }
             // Hint when query had no detectable hard criteria.
-            const noCriteria = !anyCriteria && (highScoreResults || []).length > 0;
+            const noCriteria = !anyCriteria && highScoreResults.some(
+                result => result.gemini_analysis?.scorecard_type !== 'candidate_name_match'
+            );
             const listParent = document.getElementById('candidate-list')?.parentElement;
             if (listParent && noCriteria && !listParent.querySelector('#criteria-hint')) {
                 const hint = document.createElement('div');
@@ -2335,6 +2340,10 @@ document.addEventListener('DOMContentLoaded', function () {
             // Auto-select first candidate
             if (highScoreResults.length > 0) {
                 selectCandidate(0, highScoreResults);
+                if (data.has_strict_criteria && highScoreResults.length === data.results.length) {
+                    document.getElementById('criteria-hint')?.remove();
+                    window.SimilarCandidates?.supplement?.(document.getElementById('results-area'), data);
+                }
             }
         }
 
@@ -3051,11 +3060,11 @@ document.addEventListener('DOMContentLoaded', function () {
                                 <i class="fas fa-download"></i> 
                                 Download Resume
                             </button>
-                            <button type="button"
+                            ${identityOnly ? '' : `<button type="button"
                                     class="professional-action-btn quaternary js-export-candidate-report">
                                 <i class="fas fa-file-export"></i> 
                                 Export Report
-                            </button>
+                            </button>`}
                         </div>
                     </div>
                 </div>
@@ -4096,7 +4105,7 @@ document.addEventListener('DOMContentLoaded', function () {
     window.loadSavedSearch = async function (searchId, query, options = {}) {
         if (!Number.isSafeInteger(Number(searchId)) || Number(searchId) < 1) return;
         searchId = Number(searchId);
-        let savedRoot;
+        let isCurrentSavedView;
         try {
             // Get the search resumes link element
             const searchResumesLinkElement = document.getElementById('search-resumes-link');
@@ -4106,12 +4115,12 @@ document.addEventListener('DOMContentLoaded', function () {
                 setActiveLink(searchResumesLinkElement);
             }
             loadPage('searchResumes', {...options, savedSearchId:searchId});
-            savedRoot = document.getElementById('results-area');
+            isCurrentSavedView = beginCandidateSearchView();
             if (!options.fromHistory) window.history.replaceState({workspacePage:'searchResumes', savedSearchId:searchId}, '', '#/searchResumes/' + searchId);
 
             // Wait for page to load
             await new Promise(resolve => setTimeout(resolve, 20));
-            if (document.getElementById('results-area') !== savedRoot) return;
+            if (!isCurrentSavedView()) return;
                 // Show loading
                 showLoadingMessage();
 
@@ -4121,7 +4130,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 // Fetch saved results
                 const response = await fetch(`/api/search-results/${searchId}`);
                 const data = await response.json();
-                if (document.getElementById('results-area') !== savedRoot) return;
+                if (!isCurrentSavedView()) return;
                 query = data.search_query || query;
 
                 if (data.success && data.results) {
@@ -4135,6 +4144,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         return {
                             id: result.id,
                             document_name: result.document_name,
+                            criteria_match: result.criteria_match,
                             relevance_score: result.relevance_score || 0,
                             file_path: result.file_path,
                             gemini_analysis: result.gemini_analysis || {
@@ -4183,7 +4193,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     }
                 }
         } catch (error) {
-            if (savedRoot && document.getElementById('results-area') !== savedRoot) return;
+            if (isCurrentSavedView && !isCurrentSavedView()) return;
             console.error('Error loading saved search:', error);
             hideLoadingMessage();
             // Show error message
@@ -4216,8 +4226,6 @@ document.addEventListener('DOMContentLoaded', function () {
             searchHistory = searchHistory.slice(0, 20);
         }
 
-        // Save to localStorage
-        localStorage.setItem('searchHistory', JSON.stringify(searchHistory));
     }
 
     // New dashboard initialization function

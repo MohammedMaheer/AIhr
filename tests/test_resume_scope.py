@@ -140,15 +140,21 @@ def test_name_lookup_completes_without_keyword_calls(library_db, monkeypatch):
 
 
 @pytest.mark.parametrize('advanced', [True, False])
-def test_real_sql_folder_bucket_company_and_date_filters_precede_retrieval(library_db, monkeypatch, advanced):
+@pytest.mark.parametrize('pool_size', [1, 50])
+def test_real_sql_folder_bucket_company_and_date_filters_precede_retrieval(library_db, monkeypatch, advanced, pool_size):
     monkeypatch.setattr(search, '_get_pool', lambda: library_db.pool)
     monkeypatch.setattr(search, '_embed_query', lambda query: [1,0,0])
     monkeypatch.setattr(search, '_advanced_schema_ensured', True)
     monkeypatch.setattr(search, 'ADVANCED_SEARCH_ENABLED', advanced)
-    # Nonempty criteria also exercises the supplemental exact-match branch.
+    # The one scoped match fills a pool of one but exhausts a pool of fifty.
+    from unittest.mock import Mock
+    supplement = Mock(wraps=search._criteria_sql_where)
+    monkeypatch.setattr(search, '_criteria_sql_where', supplement)
+    monkeypatch.setattr(search, '_candidate_pool_size', lambda *_: pool_size)
     rows=search._vector_search('Required skills: Figma',100,'company_id: ANY("1")',FOLDERS,
         {'tags':['UI design'],'date_from':'2026-04-01','date_to':'2026-04-30','date_basis':'received'})
     assert len(rows)==1 and rows[0]['storage_bucket']=='fixture-bucket' and rows[0]['folder']=='Networking/Nov 2026'
+    assert supplement.call_count == int(pool_size == 1)
     assert searchable_count(library_db, USER, FOLDERS)==2
     assert searchable_count(library_db, USER, FOLDERS, {'date_basis':'received','date_from':'2026-04-01','date_to':'2026-04-30'})==1
 

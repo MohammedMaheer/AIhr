@@ -6821,6 +6821,7 @@ async def similar_candidates(
     request: Request,
     query: str = Form(...),
     result_count: int = Form(10),
+    near_only: bool = Form(False),
     folders: Annotated[Optional[str], Form()] = None,
     filters: Annotated[Optional[str], Form()] = None,
     user: dict = Depends(require_auth),
@@ -6852,7 +6853,8 @@ async def similar_candidates(
         if await request.is_disconnected():
             raise HTTPException(status_code=499, detail='Search request closed.')
         if available:
-            results = await asyncio.to_thread(search, query, count, tenant, selected, filtering)
+            options = {'near_only': True} if near_only else {}
+            results = await asyncio.to_thread(search, query, count, tenant, selected, filtering, **options)
         return {'success': True, 'query': query, 'match_mode': 'similar',
                 'verification': 'indexed_profile_only', 'paid_ai_calls': 0,
                 'requested_result_count': count, 'total_results': len(results),
@@ -9980,6 +9982,7 @@ async def run_hr_scorecard_task(task_payload):
                 'cache_hits': completed_counter['cache_hits'],
                 'exact_match_shortfall': max(0, result_count - len(results)),
                 'search_criteria': task_search_criteria.to_dict(),
+                'has_strict_criteria': not task_search_criteria.is_empty(),
                 'successful_scorecards': len([r for r in results if r.get('analysis_type') == 'comprehensive_hr_scorecard']),
                 'processing_time_seconds': round(processing_time, 2),
                 'token_usage': token_summary,
@@ -10127,6 +10130,7 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                 "job_title": task_status.get('job_title', 'Position'),
                 "search_strategy": "hr_scorecard_comprehensive",
                 "assessment_incomplete": bool(progress.get('assessment_failures')),
+                "has_strict_criteria": progress.get('has_strict_criteria') is True,
                 "total_results": total,
                 "results": normalized_results,
                 "hr_scorecards": hr_scorecards,

@@ -11,18 +11,18 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
     <style>
         .gradient-bg {
-            background: #f8fafc;
+            background: linear-gradient(135deg, #edf4ff, #f8fafc 45%, #f2faf8);
         }
 
         .glass-effect {
             background: #ffffff;
             border-radius: 8px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
-            border: none;
+            box-shadow: 0 12px 34px rgba(28, 54, 96, .08), 0 2px 5px rgba(28, 54, 96, .04);
+            border: 1px solid #dfe6ef;
         }
 
         .login-container {
-            animation: fadeIn 0.5s ease-in-out;
+            animation: fadeIn .26s ease-out;
             max-width: 420px;
             width: 100%;
         }
@@ -30,7 +30,7 @@
         @keyframes fadeIn {
             from {
                 opacity: 0;
-                transform: translateY(20px);
+                transform: translateY(8px);
             }
 
             to {
@@ -39,43 +39,36 @@
             }
         }
 
-        .input-focus {
-            transition: all 0.2s ease;
-        }
-
-        .input-focus:focus {
-            transform: none;
-            box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.3);
-        }
-
         .app-input {
-            background: #f9fafb;
-            border: 1px solid #e5e7eb;
+            background: #fbfcfe;
+            border: 1px solid #c8d3e0;
+            transition: box-shadow .16s, border-color .16s;
             border-radius: 6px;
             padding: 10px 12px 10px 40px;
             width: 100%;
             color: #1f2937;
-            font-size: 0.95rem;
+            font-size: 1rem;
         }
 
         .app-input:focus {
             background: #ffffff;
             outline: none;
             border-color: #3b82f6;
+            box-shadow: 0 0 0 3px #dbeafe;
         }
 
         .app-button {
-            background: #3b82f6;
+            background: #235ad3;
             color: white;
             border-radius: 6px;
             padding: 12px;
-            font-weight: 500;
-            transition: all 0.2s;
+            font-weight: 600;
+            transition: transform .16s, background-color .16s;
             border: none;
         }
 
         .app-button:hover {
-            background: #2563eb;
+            background: #194aba;
             transform: translateY(-1px);
         }
 
@@ -90,13 +83,16 @@
             transform: translateY(-50%);
             color: #6b7280;
         }
+        .icon-container i { color: #64748b; }
+        .relative:focus-within .icon-container i { color: #235ad3; }
+        @media (max-width: 440px) { .glass-effect { padding: 22px 18px; } }
         #password { padding-right: 52px; }
         #togglePassword { width: 44px; justify-content: center; padding: 0; }
         button:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; }
         .app-button:disabled { opacity: .6; cursor: wait; }
         @media (prefers-reduced-motion: reduce) {
             .login-container { animation: none; }
-            .app-button, .input-focus { transition: none; }
+            .app-button, .app-input { transition: none; }
             .app-button:hover { transform: none; }
         }
     </style>

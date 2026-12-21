@@ -19,6 +19,31 @@ fs.mkdirSync(output,{recursive:true});
    await page.screenshot({path:path.join(output,width+'-'+name+'.png'),fullPage:true});
   }
   async function close(selector){await page.locator(selector).first().click();await page.waitForFunction(()=>!document.getElementById('app-shell').inert);}
+  await page.goto(base+'/login',{waitUntil:'networkidle'});
+  await shot('login');
+  await page.goto(base+'/#/searchResumes',{waitUntil:'networkidle'});
+  await page.route('**/api/hr-scorecard-search', route => route.fulfill({json:{
+    has_strict_criteria:true, results:[{id:1,file_path:'selected/exact.pdf',
+      gemini_analysis:{success:true,match_score:92,hr_scorecard:{candidate_overview:{name:'Fictional Designer'}}}}]}}));
+  const related = {file_name:'Design portfolio.pdf',file_path:'gs://fixture/selected/related.pdf',
+      experience_years:3,location:'Dubai',matched_criteria:[{criterion:'skill',required:'Figma'}],
+      unmet_criteria:[{criterion:'experience_years',required:'>= 5'}]};
+  await page.route('**/api/similar-candidates', route => route.fulfill({json:{success:true,results:[
+    related,related,{...related,file_path:'gs://fixture/selected/exact.pdf'}]}}));
+  await page.locator('#chat-input').fill('Designer with 5+ years. Required skills: Figma');
+  await page.locator('#send-button').click();
+  await page.locator('.match-switch button:last-child span',{hasText:'1'}).waitFor();
+  await shot('strict-results');
+  await page.locator('.match-switch button:last-child').click();
+  assert.equal(await page.locator('#similar-panel .similar-candidates-list > li').count(),1);
+  assert.equal(await page.locator('#export-all-btn').isVisible(),false);
+  assert.match(await page.locator('#similar-panel').innerText(),/Not exact matches/);
+  await shot('similar-results');
+  await page.locator('.match-switch button:first-child').click();
+  assert.equal(await page.locator('.professional-resume-card').getAttribute('data-search-result-id'),'1');
+  assert.equal(await page.locator('#candidate-count').textContent(),'1 result');
+  await page.unroute('**/api/hr-scorecard-search');
+  await page.unroute('**/api/similar-candidates');
   for(const view of ['dashboard','history','jdBuilder','settings','administration']){
    await page.goto(base+'/#/'+view,{waitUntil:'networkidle'});await shot(view);
    if(view==='dashboard'){
@@ -31,10 +56,15 @@ fs.mkdirSync(output,{recursive:true});
     await close('[data-modal="general-schedule"] [aria-label="Close schedule"]');
     await page.evaluate(()=>window.InterviewManager.list());await page.locator('[data-interview-list] table').waitFor();await shot('schedule-history');
     await close('[data-interview-list] [data-close]');
-    await page.evaluate(()=>window.InterviewManager.open(1));await page.locator('[data-edit-form]').waitFor();await shot('interview-edit');
+    await page.evaluate(()=>{window.AppNotifications.show('Previous action failed','error');window.InterviewManager.open(1);});
+    await page.locator('[data-edit-form]').waitFor();await shot('interview-edit');
+    assert.equal(await page.locator('#app-notifications').isVisible(),false);
+    await page.evaluate(()=>{window.AppNotifications.show('Review dates','warning');});
+    await page.locator('[data-interview-manager] .dialog-notifications button').click();
     await page.locator('[data-interview-manager] [data-cancel]').click();await shot('interview-cancel');
     await page.locator('[data-interview-manager] [data-close-form]').scrollIntoViewIfNeeded();await shot('interview-actions');
     await close('[data-interview-manager] [data-close]');
+    await page.locator('#app-notifications button').first().click();
     await page.evaluate(()=>window.openCandidatesByStatus('shortlisted'));await page.locator('.candidate-status-table').waitFor();await shot('status-list');
     if(width<=900)assert.notEqual(await page.locator('[data-label="Score"]').evaluate(el=>getComputedStyle(el,'::before').content),'none');
     await page.locator('[data-action="schedule"]').click();await shot('status-schedule');

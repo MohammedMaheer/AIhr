@@ -22,6 +22,10 @@ async function run(){
     assert.equal(calls.length,7);
     assert(calls.every(x=>x.options.method==='GET'&&x.url.includes('synthetic%2Ftask')));
     assert(delays.includes(2000));
+    const saving=response({status:'running',progress:{step:'saving_results'}});
+    queue=[saving,saving,response({status:'completed'}),response({...result,has_strict_criteria:true})];
+    assert.equal((await w.testPoll('final-write')).has_strict_criteria,true);
+    assert.equal(delays.filter(ms=>ms===350).length,1);
     calls.length=0;
     for(const code of [401,403,404]){
         queue=[response({},code)];

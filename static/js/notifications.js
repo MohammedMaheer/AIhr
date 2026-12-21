@@ -3,7 +3,9 @@
     const timers = new WeakMap();
     function show(message, type = 'info') {
         type = ['success', 'error', 'warning', 'info'].includes(type) ? type : 'info';
-        const dialog = [...document.querySelectorAll('.workspace-overlay:not(.hidden) .workspace-dialog')]
+        const targets = '.workspace-overlay:not(.hidden) .workspace-dialog' +
+            (type === 'error' || type === 'warning' ? ', .outreach-overlay:not(.hidden) .outreach-dialog' : '');
+        const dialog = [...document.querySelectorAll(targets)]
             .filter(element => !element.closest('[hidden],[aria-hidden="true"]')).at(-1);
         let root = dialog ? dialog.querySelector('.dialog-notifications') : document.getElementById('app-notifications');
         if (!root) {
@@ -12,7 +14,7 @@
             root.className = 'app-notifications' + (dialog ? ' dialog-notifications' : '');
             root.setAttribute('aria-label', 'Notifications');
             root.setAttribute('data-notifications-root', '');
-            if (dialog) dialog.insertBefore(root, dialog.querySelector(':scope > .workspace-dialog-body, :scope > .workspace-form, :scope > footer'));
+            if (dialog) dialog.insertBefore(root, dialog.querySelector(':scope > .workspace-dialog-body, :scope > .outreach-body, :scope > .workspace-form, :scope > footer'));
             else document.body.appendChild(root);
         }
         const text = String(message ?? '');

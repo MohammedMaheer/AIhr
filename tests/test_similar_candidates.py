@@ -46,6 +46,26 @@ def test_similar_preview_never_pads_duplicates_or_accepts_invalid_paths(monkeypa
     assert len(similar_candidates.search('Python developer',10,'',[],{}))==1
 
 
+def test_supplement_only_offers_related_profiles_with_a_real_gap(monkeypatch):
+    source = MagicMock(return_value=[
+        row(1), row(2, years=2), row(2, years=2), row(3, skills=['Cooking']),
+        row(4, years=3, score=float('nan')), row(5, years=3, folder='excluded'),
+        dict(row(6, skills=['SQL']), text='Software engineer'),
+        row(7, years=8, score=-.1),
+        dict(row(8, skills=['Surveying']), text='Civil engineer'),
+    ])
+    monkeypatch.setattr(discovery_shim, '_vector_search', source)
+    folders = [{'bucket':'qa-bucket','path':'resumes'}]
+    filters = {'tags':['Data and AI'],'date_basis':'received','date_from':'2026-01-01'}
+    results = similar_candidates.search('Software engineer with 3-5 years. Required skills: Python.',
+                                         10, 'scope', folders, filters, near_only=True)
+    assert {r['id'] for r in results} == {'2', '6'}
+    assert len(results) == 2 and all(r['unmet_criteria'] for r in results)
+    assert source.call_args.args[2:] == ('scope', folders, filters)
+    assert not similar_candidates.search('Software engineer', 10, 'scope', folders, filters, near_only=True)
+    assert source.call_count == 1
+
+
 def test_equal_gap_counts_prioritize_nearest_experience_before_semantics(monkeypatch):
     monkeypatch.setattr(discovery_shim,'_vector_search',lambda *a,**k:[
         row('far',years=20,score=.99),row('near',years=6,score=.6)])

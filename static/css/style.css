@@ -396,7 +396,34 @@ body {
 .sidebar-compact {
     width: 200px !important;
     flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
     position: relative;
+}
+
+.sidebar-brand {
+    flex: none;
+    padding: 12px 12px 14px;
+    text-align: center;
+    background: white;
+}
+.sidebar-brand img {
+    display: block;
+    width: 100%;
+    max-width: 184px;
+    margin-inline: auto;
+    /* The original artwork has extra white space above the wordmark. */
+    aspect-ratio: 4 / 1;
+    object-fit: cover;
+    object-position: center bottom;
+}
+.sidebar-brand p {
+    margin: 5px auto 0;
+    max-width: 180px;
+    color: #52617a;
+    font-size: 12px;
+    line-height: 16px;
+    text-wrap: balance;
 }
 
 #app-content, #main-content { min-width: 0; min-height: 0; }
@@ -2697,9 +2724,7 @@ button, input, .glass {
         transform: translateX(-100%);
         background: white;
     }
-    #app-navigation > .p-4 { padding-right: 52px; }
-    #app-navigation nav { flex: 1; overflow-y: auto; min-height: 0; margin-bottom: 8px; }
-    #app-navigation > .absolute { position: relative; flex-shrink: 0; }
+    #app-navigation .sidebar-brand { padding-right: 52px; }
     #app-navigation .nav-link { min-height: 48px; }
     .is-navigation-open #app-navigation { visibility: visible; transform: none; }
     #navigation-backdrop:not([hidden]) {
@@ -2743,7 +2768,8 @@ button, input, .glass {
     outline-offset: 2px;
 }
 #app-navigation nav {
-    max-height: calc(100dvh - 180px);
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding-bottom: 16px;
 }

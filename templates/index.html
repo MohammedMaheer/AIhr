@@ -108,18 +108,10 @@
         <aside id="app-navigation" aria-label="Primary navigation" class="w-52 bg-white/95 backdrop-blur-sm shadow-xl border-r border-gray-200/50 sidebar-compact">
             <button type="button" id="navigation-close" class="mobile-navigation-control" aria-label="Close navigation" title="Close navigation"><i class="fas fa-times" aria-hidden="true"></i></button>
             <!-- Logo Section -->
-            <div class="p-4 border-b border-gray-100">
-                <div class="flex items-center space-x-2">
-                    <div class="w-9 h-9 bg-white rounded-lg shadow-md flex items-center justify-center">
-                        <img src="/static/img/ai-logo.png" alt="AI Agent Recruiter"
-                            class="h-8 w-8 object-contain">
-                    </div>
-                    <div>
-                        <h1 class="text-sm font-bold text-gray-800">AI Agent Recruiter</h1>
-                        <p class="text-xs text-gray-500">Your AI Agent for Seamless Recruitment</p>
-                    </div>
-                </div>
-            </div>
+            <header class="sidebar-brand border-b border-gray-100">
+                <h1><img src="/static/img/ai-logo.png" alt="AI Agent Recruiter"></h1>
+                <p>Your AI Agent for Seamless Recruitment</p>
+            </header>
 
             <!-- Navigation -->
             <nav class="mt-4 px-2" aria-label="Main">
@@ -214,7 +206,7 @@
             </nav>
 
             <!-- User Profile -->
-            <div class="absolute bottom-0 left-0 right-0 p-2 border-t border-gray-100">
+            <div class="shrink-0 p-2 border-t border-gray-100">
                 <div class="flex items-center space-x-2 p-2 bg-gray-50 rounded-lg">
                     <div
                         class="w-7 h-7 bg-gradient-to-r from-green-400 to-blue-500 rounded-full flex items-center justify-center">

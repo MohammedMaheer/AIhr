@@ -56,6 +56,18 @@ fs.mkdirSync(output,{recursive:true});
   for(const view of ['dashboard','history','jdBuilder','settings','administration']){
    await page.goto(base+'/#/'+view,{waitUntil:'networkidle'});await shot(view);
    if(view==='dashboard'){
+    const drawer=await page.locator('#navigation-toggle').isVisible();
+    if(drawer)await page.locator('#navigation-toggle').click();
+    const brand=page.locator('.sidebar-brand');
+    await brand.waitFor();
+    assert(await brand.evaluate(header=>{
+     const image=header.querySelector('h1 img');
+     const logo=image.getBoundingClientRect();
+     const close=document.querySelector('#navigation-close').getBoundingClientRect();
+     return image.naturalWidth>0 && logo.width>=150 && logo.bottom<=header.querySelector('p').getBoundingClientRect().top
+       && (!close.width || logo.right<=close.left);
+    }),'Full wordmark above tagline at '+width);
+    if(drawer)await page.locator('#navigation-close').click();
     const matchCounts=page.locator('.dashboard-search-count');await matchCounts.first().waitFor();
     assert(await matchCounts.evaluateAll(items=>items.every(item=>{
      const textRange=document.createRange();textRange.selectNodeContents(item);

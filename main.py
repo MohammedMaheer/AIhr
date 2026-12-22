@@ -13494,26 +13494,35 @@ async def oauth_google_callback(request: Request,
 
 
 # ---- OAuth: Microsoft ------------------------------------------------------
+@app.get("/microsoft-setup")
 @app.get("/microsoft-approval")
 async def microsoft_approval_review():
     return FileResponse(Path(__file__).resolve().parent / "static/review/microsoft-approval.html",
                         media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/oauth/microsoft/setup")
+@limiter.limit("10/minute")
+async def microsoft_setup(request: Request, check: bool = False):
+    from services.microsoft_consent import microsoft_config, setup_details
+    details = await asyncio.to_thread(setup_details, microsoft_config(request), check)
+    return JSONResponse(details, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/oauth/microsoft/admin-consent/start")
 @limiter.limit("10/minute")
 async def microsoft_admin_consent_start(request: Request):
-    from services.calendar_service import calendar_config
-    from services.microsoft_consent import start_consent
-    return start_consent(calendar_config().get("microsoft") or {})
+    from services.microsoft_consent import microsoft_config, start_consent
+    return start_consent(microsoft_config(request))
 
 
 @app.get("/api/oauth/microsoft/start")
 @limiter.limit("20/minute")
 async def oauth_microsoft_start(request: Request,
                                 user: dict = Depends(require_auth)):
-    from services.calendar_service import calendar_config, MICROSOFT_SCOPES
-    cfg = (calendar_config().get("microsoft") or {})
+    from services.calendar_service import MICROSOFT_SCOPES
+    from services.microsoft_consent import microsoft_config
+    cfg = microsoft_config(request)
     if not (cfg.get("client_id") and cfg.get("redirect_uri")):
         raise HTTPException(status_code=503,
                             detail="Microsoft OAuth not configured. See docs/INTEGRATIONS_SETUP.md")
@@ -13547,19 +13556,18 @@ async def oauth_microsoft_callback(request: Request,
                                    state: Optional[str] = None,
                                    error: Optional[str] = None,
                                    admin_consent: Optional[str] = None):
+    from services.microsoft_consent import microsoft_config
+    cfg = microsoft_config(request)
     if admin_consent is not None or (state or "").startswith("ms-admin-"):
-        from services.calendar_service import calendar_config
         from services.microsoft_consent import finish_consent
-        return finish_consent(request, calendar_config().get("microsoft") or {})
+        return finish_consent(request, cfg)
     from services.oauth_state import validate, cookie_name, callback_response
-    from services.calendar_service import calendar_config
     try:
         user = await require_auth(request, request.cookies.get("session_token"))
     except HTTPException as exc:
         if exc.status_code == 401:
             return callback_response('microsoft', 'session_expired')
         raise
-    cfg = calendar_config().get("microsoft") or {}
     verifier = validate(request.cookies.get(cookie_name("microsoft"), ""), state,
                         "microsoft", user["id"], request.cookies.get("session_token"), cfg)
     if error:
@@ -13568,8 +13576,7 @@ async def oauth_microsoft_callback(request: Request,
         return callback_response('microsoft', 'failed')
     user_id = user["id"]
 
-    from services.calendar_service import calendar_config, MICROSOFT_SCOPES
-    cfg = (calendar_config().get("microsoft") or {})
+    from services.calendar_service import MICROSOFT_SCOPES
     tenant = cfg.get("tenant_id") or "common"
     try:
         r = await asyncio.to_thread(requests.post,

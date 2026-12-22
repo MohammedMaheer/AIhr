@@ -27,9 +27,10 @@ import os
 import smtplib
 import ssl
 from datetime import datetime
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import formataddr
+from email.utils import formataddr, make_msgid
 from typing import Any, Optional
 
 import requests
@@ -37,6 +38,7 @@ from jinja2 import BaseLoader, TemplateError, nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from services.integration_errors import provider_failure
+from services.email_branding import LOGO_PATH, logo_bytes
 
 log = logging.getLogger(__name__)
 
@@ -199,6 +201,29 @@ def render_candidate_email(subject_tpl, body_tpl, ctx):
 # ---------------------------------------------------------------------------
 # Transport 1: SMTP
 # ---------------------------------------------------------------------------
+def _inline_brand(body_html: str):
+    """Preview uses a same-origin path. Delivery embeds only our bundled PNG."""
+    marker = f'<img src="{LOGO_PATH}"'
+    if marker not in body_html:
+        return body_html, None
+    cid = make_msgid(domain="smarthr.invalid")[1:-1]
+    return body_html.replace(marker, f'<img src="cid:{cid}"', 1), cid
+
+
+def _mime_html(body_html: str):
+    content, cid = _inline_brand(body_html)
+    html = MIMEText(content, "html", "utf-8")
+    if not cid:
+        return html
+    related = MIMEMultipart("related", type="text/html")
+    related.attach(html)
+    image = MIMEImage(logo_bytes(), _subtype="png")
+    image.add_header("Content-ID", f"<{cid}>")
+    image.add_header("Content-Disposition", "inline", filename="efforts-solutions-logo.png")
+    related.attach(image)
+    return related
+
+
 def _send_via_smtp(to: str, subject: str, body_html: str,
                    body_text: Optional[str] = None,
                    from_addr: Optional[str] = None) -> dict:
@@ -217,7 +242,7 @@ def _send_via_smtp(to: str, subject: str, body_html: str,
     if body_text:
         msg.attach(MIMEText(body_text, "plain", "utf-8"))
     # Always attach HTML last so most clients show it.
-    msg.attach(MIMEText(body_html or body_text or "", "html", "utf-8"))
+    msg.attach(_mime_html(body_html or body_text or ""))
     port = int(cfg.get("port") or 587)
     submission_started = accepted = False
     try:
@@ -255,6 +280,7 @@ def _send_via_smtp(to: str, subject: str, body_html: str,
 def _send_via_graph(token: str, sender_user: Optional[str],
                     to: str, subject: str, body_html: str) -> dict:
     who = sender_user or "me"
+    body_html, cid = _inline_brand(body_html)
     base = (f"https://graph.microsoft.com/v1.0/users/{who}"
             if who != "me" else "https://graph.microsoft.com/v1.0/me")
     payload = {
@@ -265,6 +291,13 @@ def _send_via_graph(token: str, sender_user: Optional[str],
         },
         "saveToSentItems": True,
     }
+    if cid:
+        payload["message"]["attachments"] = [{
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": "efforts-solutions-logo.png", "contentType": "image/png",
+            "isInline": True, "contentId": cid,
+            "contentBytes": base64.b64encode(logo_bytes()).decode("ascii"),
+        }]
     try:
         r = requests.post(
             f"{base}/sendMail",
@@ -286,7 +319,7 @@ def _send_via_graph(token: str, sender_user: Optional[str],
 # ---------------------------------------------------------------------------
 def _send_via_gmail(token: str, sender_email: Optional[str],
                     to: str, subject: str, body_html: str) -> dict:
-    msg = MIMEText(body_html, "html", "utf-8")
+    msg = _mime_html(body_html)
     msg["to"] = to
     msg["subject"] = subject
     if sender_email:

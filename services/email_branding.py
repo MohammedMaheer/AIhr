@@ -1,13 +1,22 @@
 """Safe presentation for recruitment mail without changing delivery semantics."""
 from datetime import date, datetime, time
 from html import escape
-import os
+from functools import lru_cache
+from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from lxml import html
 
 BRAND = "Efforts Solutions"
+LOGO_PATH = "/static/review/efforts-solutions-logo.png"
+
+
+@lru_cache(maxsize=1)
+def logo_bytes():
+    return (Path(__file__).resolve().parents[1] / LOGO_PATH.lstrip("/")).read_bytes()
+
+
 _TAGS = {"a", "b", "blockquote", "br", "code", "div", "em", "h1", "h2", "h3", "h4",
          "hr", "i", "img", "li", "ol", "p", "span", "strong", "table", "tbody", "td",
          "th", "thead", "tr", "u", "ul"}
@@ -85,17 +94,13 @@ def branded_html(body, *, company=BRAND):
     if not container.text_content().strip() and not container.findall(".//img"):
         raise ValueError("Email content cannot be empty")
     content = escape(container.text or "") + "".join(html.tostring(child, encoding="unicode") for child in container)
-    base = os.getenv("PUBLIC_BASE_URL", "https://effortsairecruiter.tech").rstrip("/")
-    if not safe_url(base):
-        base = "https://effortsairecruiter.tech"
-    logo = escape(base + "/static/review/efforts-solutions-logo.png", quote=True)
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
         '<body style="margin:0;background:#f3f5f7;color:#20252d;">'
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f5f7;"><tr><td align="center" style="padding:24px 12px;">'
         '<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e1e5eb;">'
         '<tr><td style="background:#171c24;padding:26px 28px;">'
-        f'<img src="{logo}" width="200" alt="Efforts Solutions" style="display:block;width:200px;max-width:100%;height:auto;border:0;">'
+        f'<img src="{LOGO_PATH}" width="200" alt="Efforts Solutions" style="display:block;width:200px;max-width:100%;height:auto;border:0;">'
         '<div style="font:13px Arial,sans-serif;color:#ffffff;margin-top:12px;">Recruitment</div></td></tr>'
         '<tr><td style="padding:28px;font:15px/1.65 Arial,Helvetica,sans-serif;color:#20252d;word-break:break-word;">'
         + content +

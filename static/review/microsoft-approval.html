@@ -8,7 +8,7 @@
     <title>SmartHR Microsoft Permission Review | Efforts Solutions</title>
     <style>
         * { box-sizing: border-box; }
-        body { margin: 0; font: 16px/1.55 Arial, sans-serif; color: #20252b; background: #f6f7f9; }
+        body { margin: 0; font: 16px/1.55 Arial, sans-serif; color: #162541; background: linear-gradient(145deg,#e8f1ff,#f8fbff 40%,#e9faf4); }
         header { background: #171c25; }
         header div, main { max-width: 880px; margin: auto; padding: 24px; }
         header img { display: block; width: 184px; height: auto; }
@@ -23,8 +23,17 @@
         td:first-child { font-weight: bold; width: 33%; overflow-wrap: anywhere; }
         .identity { font-size: 14px; color: #58616b; overflow-wrap: anywhere; }
         .actions { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin: 25px 0 14px; }
-        .primary { display: inline-block; background: #145c98; color: white; padding: 12px 18px; border-radius: 4px; text-decoration: none; font-weight: bold; }
-        .primary:focus-visible { outline: 3px solid #20252b; outline-offset: 4px; }
+        button, .primary { display: inline-block; border: 1px solid #bdcfe9; background: white; color: #1549ac; padding: 11px 16px; border-radius: 8px; text-decoration: none; font: 600 15px/1.45 Arial,sans-serif; cursor: pointer; }
+        .primary { background: #2359cd; color: white; border-color: #2359cd; }
+        button:disabled { opacity: .65; cursor: wait; }
+        :focus-visible { outline: 3px solid #20252b; outline-offset: 4px; }
+        .setup { padding: 20px; margin: 24px 0; border: 1px solid #d6e2f1; background: #fff; border-radius: 8px; }
+        .setup h2 { margin-top: 0; }
+        .setup .actions { margin: 16px 0 0; gap: 10px; }
+        .setup code { display: block; border-radius: 8px; background: #eff5ff; padding: 12px; overflow-wrap: anywhere; user-select: all; font-size: 14px; }
+        [hidden] { display: none; }
+        #check-result { font-size: 15px; margin-bottom: 0; }
+        #check-result.ready { color: #076952; }
         .notice { color: #704500; }
         footer { margin-top: 30px; font-size: 13px; color: #58616b; }
         @media (max-width: 480px) { h1 { font-size: 24px; } th, td { padding: 9px; font-size: 14px; } header div, main { padding-left: 18px; padding-right: 18px; } .primary { width: 100%; text-align: center; } }
@@ -33,12 +42,26 @@
 <body>
     <header><div><img src="/static/review/efforts-solutions-logo.png" alt="Efforts Solutions"></div></header>
     <main>
-        <h1>SmartHR Microsoft Permission Review</h1>
-        <p>For the organization's Microsoft 365 administrator. Review access to email, Outlook calendars and Microsoft Teams interview meetings before approving it in Microsoft.</p>
+        <h1>Microsoft 365 setup</h1>
+        <p>Connect Outlook and Teams to Efforts AI Recruiter. Sign in only on Microsoft's website.</p>
         <p class="identity">Registered application: <strong>AI Recruitment Tool</strong><br>
-            Application ID: 8265f455-0545-4cd3-966a-1a9f11cdd861</p>
+            Application ID: <span id="app-id">Loading...</span></p>
+        <p id="load-status" role="status">Checking setup...</p>
+        <noscript>Enable JavaScript to check the Microsoft sign-in address.</noscript>
+        <section class="setup" id="setup" hidden>
+            <h2>Confirm the sign-in address</h2>
+            <p>App owner: in Microsoft Entra, open <strong>Authentication</strong>. Add this address under <strong>Web</strong> redirect URIs and save. Keep the existing addresses.</p>
+            <code id="callback"></code>
+            <div class="actions">
+                <button id="copy" type="button">Copy address</button>
+                <a class="primary" id="entra" target="_blank" rel="noopener noreferrer">Sign in to Microsoft Entra</a>
+                <button id="check" type="button">Check address</button>
+            </div>
+            <p id="check-result" role="status"></p>
+        </section>
 
-        <h2>Requested access</h2>
+        <h2 id="permissions">Review permissions</h2>
+        <p>Microsoft 365 administrator: if your organization already approved these permissions for this app, adding an address does not require a new grant.</p>
         <table>
             <thead><tr><th scope="col">Permission</th><th scope="col">Purpose</th></tr></thead>
             <tbody>
@@ -57,14 +80,65 @@
 
         <h2>Before approval</h2>
         <p>The registration is shared and already has broader application-level mail permissions. Those existing grants are separate from this request and should be reviewed by your administrator.</p>
-        <p class="notice"><strong>Production activation is pending security remediation and mailbox verification.</strong> Administrator approval alone does not connect a recruiter account, fix Outlook imports, or certify the application as ready.</p>
         <p>Opening this page grants nothing. The Microsoft approval step requires a suitably authorized administrator for this organization's tenant. Do not disable MFA.</p>
 
-        <div class="actions">
+        <div class="actions" id="approval" hidden>
             <a class="primary" href="/api/oauth/microsoft/admin-consent/start">Review Permissions in Microsoft</a>
         </div>
+        <p id="next" class="notice" hidden>Check the sign-in address above before continuing to Microsoft.</p>
+        <p>Recruiters: <a href="/#/settings">open Settings</a> after signing in and connect your own Microsoft account.</p>
         <footer>Efforts Solutions &middot; SmartHR<br>
             Approval is recorded by Microsoft. Confirm the final grant in Microsoft Entra before connecting recruiter accounts.</footer>
     </main>
+    <script>
+        const byId = id => document.getElementById(id);
+        const statusLine = byId('check-result');
+        async function settings(check = false) {
+            const response = await fetch('/api/oauth/microsoft/setup' + (check ? '?check=true' : ''), {cache:'no-store'});
+            if (!response.ok) throw new Error('Setup unavailable');
+            return response.json();
+        }
+        byId('copy').onclick = async () => {
+            try {
+                await navigator.clipboard.writeText(byId('callback').textContent);
+                byId('copy').textContent = 'Copied';
+                setTimeout(() => byId('copy').textContent = 'Copy address', 2000);
+            } catch {
+                window.getSelection().selectAllChildren(byId('callback'));
+                statusLine.textContent = 'Copy the selected address manually.';
+            }
+        };
+        byId('check').onclick = async () => {
+            byId('check').disabled = true;
+            statusLine.className = '';
+            statusLine.textContent = 'Checking with Microsoft...';
+            try {
+                const data = await settings(true);
+                if (data.accepted === null || data.redirect_uri !== byId('callback').textContent) throw new Error();
+                byId('approval').hidden = !data.accepted;
+                byId('next').hidden = data.accepted;
+                statusLine.className = data.accepted ? 'ready' : 'notice';
+                statusLine.textContent = data.accepted
+                    ? 'Microsoft accepted this address. Review permissions below if needed.'
+                    : 'Address not confirmed. Check the Web entry in Entra, save it and retry in a few minutes.';
+            } catch {
+                statusLine.textContent = 'Microsoft could not be checked. Please try again in a minute.';
+            } finally {
+                byId('check').disabled = false;
+            }
+        };
+        settings().then(data => {
+            byId('app-id').textContent = data.client_id;
+            byId('callback').textContent = data.redirect_uri;
+            byId('entra').href = 'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Authentication/appId/' + encodeURIComponent(data.client_id);
+            byId('setup').hidden = !data.backup;
+            byId('next').hidden = !data.backup;
+            byId('approval').hidden = data.backup;
+            byId('load-status').hidden = true;
+        }).catch(() => {
+            byId('app-id').textContent = 'Unavailable';
+            byId('load-status').textContent = 'Microsoft setup is unavailable. Please refresh in a minute.';
+        });
+    </script>
 </body>
 </html>

@@ -1,16 +1,24 @@
 /* One clipped, composited layer behind the work surface. No per-frame script or blur. */
-body.recruiter-colors { isolation: isolate; background: #f6f9ff; }
+body.recruiter-colors {
+    --surface-radius: 8px;
+    --ink: #162541;
+    --secondary: #495d77;
+    --accent: #2359cd;
+    --stroke: #d8e2f0;
+    --panel-shadow: 0 2px 5px #1c38530a, 0 5px 16px #1c385307;
+    isolation: isolate; background: #f6f9ff; color: var(--ink);
+}
 .brand-current {
     position: fixed; inset: 0; overflow: hidden; pointer-events: none; z-index: -1;
-    background: linear-gradient(160deg, #e6f0ff, #fff 66%, #e6fbf3);
+    background: #f8fbff;
 }
 .brand-current::before {
     content: ""; position: absolute; inset: -16% -23%;
     background:
-        linear-gradient(22deg, #ff8464 6%, #ffc250 23%, transparent 49%),
-        linear-gradient(148deg, #3752da 11%, transparent 45%, #68d39d 80%),
-        linear-gradient(70deg, #ffe37b, #f4f8ff 36%, #779ffc 63%, #1daac8);
-    opacity: .23;
+        linear-gradient(26deg, #ff7560 9%, #ffb047 22%, #ffe893 28%, transparent 45%),
+        linear-gradient(152deg, #7463ef 8%, #4389ff 22%, transparent 44%, #35cda3 83%),
+        linear-gradient(56deg, #ffe298 13%, #fff 40%, #89deff 65%, #1ac5be 80%);
+    opacity: .32;
 }
 .sign-in .brand-current::before { opacity: .89; }
 .sign-in .brand-current::after {
@@ -24,12 +32,13 @@ body.recruiter-colors { isolation: isolate; background: #f6f9ff; }
 .motion-choice input { accent-color: #2255cc; width: 15px; height: 15px; }
 .sign-in .motion-choice { justify-content: center; font-size: 12px; }
 @keyframes brand-drift {
-    0% { transform: translate3d(-13%, -9%, 0); }
-    55% { transform: translate3d(12%, 6%, 0); }
-    100% { transform: translate3d(-3%, 11%, 0); }
+    0% { transform: translate3d(-9%, 3%, 0); }
+    35% { transform: translate3d(12%, -10%, 0); }
+    72% { transform: translate3d(8%, 11%, 0); }
+    100% { transform: translate3d(-14%, -8%, 0); }
 }
 @media (prefers-reduced-motion: no-preference) {
-    .brand-current::before { animation: brand-drift 18s ease-in-out infinite alternate; }
+    .brand-current::before { animation: brand-drift 24s ease-in-out infinite alternate; }
     body:has(.motion-choice input:not(:checked)) .brand-current::before,
     body:has(.workspace-overlay, .outreach-overlay) .brand-current::before { animation-play-state: paused; }
 }

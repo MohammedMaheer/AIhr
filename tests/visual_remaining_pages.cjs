@@ -87,6 +87,16 @@ fs.mkdirSync(output,{recursive:true});
    }else if(view==='settings'){
     await page.locator('#recruiter-integrations').waitFor();
     assert.equal(await page.locator('[data-provider="google"] [data-connect]').isDisabled(),true);
+    assert(await page.locator('[data-manage-users]').isVisible());
+    assert.equal(await page.locator('[data-provider="microsoft"]').getAttribute('data-status'),'connected');
+    const companies=page.locator('#company-details details');
+    assert.equal(await companies.count(),2);
+    assert.equal(await companies.last().evaluate(el=>el.open),false);
+    await companies.last().locator('summary').click();
+    assert(await companies.last().evaluate(el=>el.open));
+    assert(await page.locator('.settings-panel').evaluateAll(items=>items.every(el=>
+      el.scrollWidth<=el.clientWidth+1 && parseFloat(getComputedStyle(el).borderRadius)>=8)));
+    await shot('settings-companies');
    }else if(view==='administration'){
     await page.locator('[data-add]').click();await shot('add-company');await close('[data-admin-dialog] [data-close]');
     await page.locator('[title="Edit company"]').first().click();await shot('edit-company');await close('[data-admin-dialog] [data-close]');

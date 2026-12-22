@@ -765,10 +765,10 @@ document.addEventListener('DOMContentLoaded', function () {
                         </div>
                     </div>
                     <!-- Upload Options -->
-                    <div class="bg-white rounded-xl p-6 shadow-sm border border-gray-200 mb-6">
+                    <div class="upload-options bg-white rounded-xl p-6 shadow-sm border border-gray-200 mb-6">
                         <div class="mb-6">
                             <h3 class="text-lg font-semibold text-gray-900 mb-4">Upload Options</h3>
-                            <div class="flex space-x-4">
+                            <div class="upload-modes flex space-x-4">
                                 <button id="file-upload-tab" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors font-medium">
                                     <i class="fas fa-file-upload mr-2"></i>File Upload
                                 </button>
@@ -1039,20 +1039,27 @@ document.addEventListener('DOMContentLoaded', function () {
         resumeLibrary: '<section id="resume-library-workspace" class="max-w-7xl mx-auto"></section>',
         jobApplications: '<section id="job-applications-workspace" class="max-w-7xl mx-auto"></section>',
         settings: `
-            <div class="p-4 h-full overflow-y-auto bg-gray-50">
-                <div class="max-w-4xl mx-auto">
-                    <div class="mb-6">
-                        <h2 class="text-2xl font-bold text-gray-900">Settings</h2>
-                        <p class="mt-1 text-gray-600 text-sm">Manage connected accounts and company details</p>
+            <div class="settings-page max-w-5xl mx-auto">
+                <div class="workspace-header">
+                    <div>
+                        <h2>Settings</h2>
+                        <p class="mt-1 text-sm">Manage connected accounts and company details</p>
                     </div>
-
-                    <section id="recruiter-integrations" class="recruiter-integrations" aria-labelledby="connections-title">
+                    <div id="user-management-section" hidden>
+                        <button type="button" data-manage-users class="workspace-button is-primary">
+                            <i class="fas fa-users" aria-hidden="true"></i>Manage users
+                        </button>
+                    </div>
+                </div>
+                <div class="settings-content-grid">
+                    <section id="recruiter-integrations" class="settings-panel recruiter-integrations" aria-labelledby="connections-title">
                         <div class="connections-heading">
-                            <h3 id="connections-title" class="text-lg font-semibold text-gray-900">Connected accounts</h3>
+                            <h3 id="connections-title" class="text-lg font-semibold text-gray-900"><i class="fas fa-link" aria-hidden="true"></i>Connected accounts</h3>
                             <button type="button" data-refresh-connections aria-label="Refresh connections" title="Refresh connections"><i class="fas fa-sync-alt" aria-hidden="true"></i></button>
                         </div>
                         <p data-connection-notice role="status" aria-live="polite"></p>
                         <div class="connection-row" data-provider="microsoft">
+                            <i class="fab fa-microsoft" aria-hidden="true"></i>
                             <div><h4>Microsoft 365</h4><p data-account-state>Loading...</p></div>
                             <div class="connection-actions">
                                 <button type="button" data-connect disabled><i class="fas fa-link" aria-hidden="true"></i> <span>Connect Microsoft</span></button>
@@ -1060,60 +1067,33 @@ document.addEventListener('DOMContentLoaded', function () {
                             </div>
                         </div>
                         <div class="connection-row" data-provider="google">
+                            <i class="fab fa-google" aria-hidden="true"></i>
                             <div><h4>Google</h4><p data-account-state>Loading...</p></div>
                             <div class="connection-actions">
                                 <button type="button" data-connect disabled><i class="fas fa-link" aria-hidden="true"></i> <span>Connect Google</span></button>
                                 <button type="button" data-disconnect disabled aria-label="Disconnect Google" title="Disconnect Google"><i class="fas fa-unlink" aria-hidden="true"></i></button>
                             </div>
                         </div>
-                        <div class="connection-row"><h4>SMTP email</h4><p data-smtp-state>Loading...</p></div>
-                        <a href="/microsoft-approval" target="_blank" rel="noopener noreferrer">Microsoft administrator review</a>
+                        <div class="connection-row">
+                            <i class="fas fa-envelope" aria-hidden="true"></i>
+                            <div><h4>SMTP email</h4><p data-smtp-state>Loading...</p></div>
+                        </div>
+                        <a href="/microsoft-approval" target="_blank" rel="noopener noreferrer">Microsoft administrator review <i class="fas fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
                     </section>
-                    
-                    <div class="settings-content-grid grid grid-cols-1 lg:grid-cols-2 gap-6">
-                        <!-- Permission-scoped administration shortcut -->
-                        <div id="user-management-section" class="bg-white rounded-xl p-6 shadow-sm border border-gray-200">
-                            <div class="flex items-center justify-between mb-4">
-                                <div>
-                                    <h3 class="text-lg font-semibold text-gray-900">Team administration</h3>
-                                </div>
-                                <button type="button" data-manage-users class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium">
-                                    <i class="fas fa-users-cog mr-2" aria-hidden="true"></i>Manage users
-                                </button>
-                            </div>
-                            
+                    <section class="settings-panel account-profile" aria-labelledby="account-title">
+                        <h3 id="account-title"><i class="fas fa-user" aria-hidden="true"></i>My account</h3>
+                        <label for="display-name">Display name</label>
+                        <input type="text" id="display-name" placeholder="Your display name" readonly>
+                        <label for="email-address">Email address</label>
+                        <input type="email" id="email-address" placeholder="your.email@company.com" readonly>
+                        <p>Contact your administrator to change your name or email.</p>
+                    </section>
+                    <section id="company-info-section" class="settings-panel" aria-labelledby="company-title">
+                        <h3 id="company-title"><i class="fas fa-building" aria-hidden="true"></i>Company information</h3>
+                        <div id="company-details" aria-live="polite">
+                            <p class="text-sm">Loading company information...</p>
                         </div>
-                        
-                        <!-- Company Information -->
-                        <div id="company-info-section" class="bg-white rounded-xl p-6 shadow-sm border border-gray-200">
-                            <h3 class="text-lg font-semibold text-gray-900 mb-4">Company Information</h3>
-                            <div id="company-details" class="space-y-3">
-                                <div class="text-center text-gray-500 py-4">
-                                    <i class="fas fa-building text-2xl text-gray-300 mb-2"></i>
-                                    <p class="text-sm">Loading company information...</p>
-                                </div>
-                            </div>
-                        </div>
-                        
-                        <!-- Account Settings -->
-                        <div class="bg-white rounded-xl p-6 shadow-sm border border-gray-200">
-                            <h3 class="text-lg font-semibold text-gray-900 mb-4">Account Settings</h3>
-                            <div class="space-y-4">
-                                <div>
-                                    <label for="display-name" class="block text-sm font-medium text-gray-700 mb-2">Display Name</label>
-                                    <input type="text" id="display-name" class="w-full px-3 py-2 border border-gray-300 rounded-lg bg-gray-50 text-gray-700" placeholder="Your display name" readonly>
-                                </div>
-                                <div>
-                                    <label for="email-address" class="block text-sm font-medium text-gray-700 mb-2">Email Address</label>
-                                    <input type="email" id="email-address" class="w-full px-3 py-2 border border-gray-300 rounded-lg bg-gray-50 text-gray-700" placeholder="your.email@company.com" readonly>
-                                </div>
-                                <p class="text-xs text-gray-500">
-                                    <i class="fas fa-info-circle mr-1"></i>
-                                    Contact your administrator to change your name or email.
-                                </p>
-                            </div>
-                        </div>
-                    </div>
+                    </section>
                 </div>
             </div>
         `
@@ -7022,6 +7002,7 @@ async function initializeRecruiterIntegrations() {
             root.querySelectorAll('[data-provider]').forEach(row => {
                 const provider = row.dataset.provider;
                 const state = data[provider] || {};
+                row.dataset.status = state.reconnect_required ? 'attention' : state.connected ? 'connected' : 'inactive';
                 const text = state.connected ? (state.account_email || 'Account saved') : 'Not connected';
                 row.querySelector('[data-account-state]').textContent = text +
                     (state.reconnect_required ? ' - Reconnect required' : '');
@@ -7032,10 +7013,14 @@ async function initializeRecruiterIntegrations() {
                 connect.title = state.client_configured ? '' : 'Provider is not configured';
                 row.querySelector('[data-disconnect]').disabled = pending || !state.connected;
             });
-            root.querySelector('[data-smtp-state]').textContent = data.smtp?.configured ? 'Configured' : 'Not configured';
+            const smtp = root.querySelector('[data-smtp-state]');
+            smtp.textContent = data.smtp?.configured ? 'Configured' : 'Not configured';
+            smtp.closest('.connection-row').dataset.status = data.smtp?.configured ? 'connected' : 'inactive';
         } catch (_) {
             if (root.isConnected && current === version) {
                 notice.textContent = 'Connection status unavailable. Refresh to retry.';
+                root.querySelectorAll('.connection-row').forEach(row => row.removeAttribute('data-status'));
+                root.querySelectorAll('[data-account-state],[data-smtp-state]').forEach(el => el.textContent = 'Status unavailable');
                 root.querySelectorAll('[data-connect],[data-disconnect]').forEach(button => button.disabled = true);
             }
         } finally {
@@ -7083,12 +7068,9 @@ function loadUserInfo() {
         if (displayNameInput) displayNameInput.value = window.currentUser.full_name || '';
         if (emailInput) emailInput.value = window.currentUser.email || '';
 
-        // Hide user management section if not tenant admin
         const userManagementSection = document.getElementById('user-management-section');
-        if (window.currentUser.user_type !== 'tenant_admin' && window.currentUser.user_type !== 'super_admin') {
-            if (userManagementSection) {
-                userManagementSection.style.display = 'none';
-            }
+        if (userManagementSection) {
+            userManagementSection.hidden = !['tenant_admin', 'super_admin'].includes(window.currentUser.user_type);
         }
     }
 }
@@ -7112,12 +7094,12 @@ async function loadCompanyInfo() {
         return Number.isFinite(number) ? number.toLocaleString() : 'N/A';
     };
 
-    const renderCompanyRows = (company) => `
+    const renderCompanyRows = (company, showName = true) => `
         <div class="space-y-3">
-            <div class="flex justify-between gap-4">
+            ${showName ? `<div class="flex justify-between gap-4">
                 <span class="text-sm font-medium text-gray-700">Company Name:</span>
                 <span class="text-sm text-gray-900 text-right">${escapeHtml(company.company_name || 'N/A')}</span>
-            </div>
+            </div>` : ''}
             <div class="flex justify-between gap-4">
                 <span class="text-sm font-medium text-gray-700">Company Code:</span>
                 <span class="text-sm text-gray-900 text-right">${escapeHtml(company.company_code || 'N/A')}</span>
@@ -7169,10 +7151,11 @@ async function loadCompanyInfo() {
                         <span class="text-sm text-gray-900 text-right">${formatNumber(companies.length)} total, ${formatNumber(activeCount)} active</span>
                     </div>
                     <div class="space-y-3">
-                        ${companies.slice(0, 5).map(company => `
-                            <div class="border border-gray-200 rounded-lg p-3">
-                                ${renderCompanyRows(company)}
-                            </div>
+                        ${companies.slice(0, 5).map((company, index) => `
+                            <details ${index === 0 ? 'open' : ''}>
+                                <summary>${escapeHtml(company.company_name || 'Unnamed company')}</summary>
+                                ${renderCompanyRows(company, false)}
+                            </details>
                         `).join('')}
                         ${companies.length > 5 ? `<p class="text-xs text-gray-500">${formatNumber(companies.length - 5)} more companies are available in Manage Companies.</p>` : ''}
                     </div>

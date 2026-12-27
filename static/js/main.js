@@ -71,8 +71,13 @@ function localDateInputValue(date = new Date()) {
 function scheduleZoneOptions() {
     const current = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
     const select = document.createElement('select');
-    for (const zone of new Set([current, 'Asia/Dubai', 'Asia/Kolkata', 'UTC', 'Europe/London', 'America/New_York'])) {
-        select.appendChild(new Option(zone, zone, zone === current, zone === current));
+    const gulfZones = new Map([
+        ['Asia/Dubai', 'Dubai, UAE (UTC+4)'], ['Asia/Riyadh', 'Riyadh, Saudi Arabia (UTC+3)'],
+        ['Asia/Qatar', 'Doha, Qatar (UTC+3)'], ['Asia/Kuwait', 'Kuwait City (UTC+3)'],
+        ['Asia/Bahrain', 'Manama, Bahrain (UTC+3)'], ['Asia/Muscat', 'Muscat, Oman (UTC+4)']
+    ]);
+    for (const zone of new Set([current, ...gulfZones.keys(), 'Asia/Kolkata', 'UTC', 'Europe/London', 'America/New_York'])) {
+        select.appendChild(new Option(gulfZones.get(zone) || zone, zone, zone === current, zone === current));
     }
     return select.innerHTML;
 }

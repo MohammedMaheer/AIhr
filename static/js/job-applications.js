@@ -3,6 +3,14 @@
     const esc = value => (window.escapeAttr || window.escapeHtml)(String(value ?? ''));
     const statuses = ['received', 'reviewing', 'shortlisted', 'rejected', 'hired', 'withdrawn'];
 
+    // Only exact preset text is bilingual. Recruiter edits remain verbatim.
+    const gulfQuestions = [
+        ['When could you start, including any notice period?', 'متى يمكنك بدء العمل مع احتساب فترة الإشعار؟'],
+        ['Would you need to relocate to work at the advertised location?', 'هل تحتاج إلى الانتقال للعمل في الموقع المذكور في الإعلان؟'],
+        ['Would you need employer support to obtain a work permit for this role?', 'هل تحتاج إلى مساعدة من صاحب العمل للحصول على تصريح عمل لهذه الوظيفة؟'],
+        ['What monthly salary would you expect? Please specify the currency.', 'ما الراتب الشهري الذي تتوقعه؟ يرجى تحديد العملة.']
+    ];
+
     async function request(url, options = {}) {
         let response;
         try { response = await fetch(url, {credentials: 'same-origin', ...options}); }
@@ -120,7 +128,8 @@
                 return;
             }
             content.innerHTML = '<table class="workspace-table job-pages-table"><thead><tr><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Applications</th><th scope="col">Actions</th></tr></thead><tbody>' +
-                pages.map(page => '<tr><td data-label="Role"><strong>' + esc(page.title) + '</strong><div class="workspace-muted">' + esc([page.location, page.employment_type].filter(Boolean).join(' | ') || 'Location not specified') + '</div></td>' +
+                pages.map(page => '<tr><td data-label="Role"><strong>' + esc(page.title) + '</strong><div class="workspace-muted">' + esc([page.location, page.employment_type].filter(Boolean).join(' | ') || 'Location not specified') + '</div>' +
+                    (page.status === 'published' && page.public_url ? '<button type="button" data-invite="' + Number(page.id) + '" class="workspace-button"><i class="fas fa-copy" aria-hidden="true"></i>Copy bilingual invite</button>' : '') + '</td>' +
                     '<td data-label="Status"><span class="workspace-status ' + (page.status === 'published' ? 'is-active' : '') + '"><span aria-hidden="true"></span>' + esc(page.status) + '</span>' +
                     (Number(page.indexing_pending) ? '<div class="workspace-muted">' + Number(page.indexing_pending).toLocaleString() + (Number(page.indexing_pending) === 1 ? ' CV needs indexing' : ' CVs need indexing') + '</div>' : '') + '</td>' +
                     '<td data-label="Applications"><button type="button" data-applicants="' + Number(page.id) + '" class="job-page-count" aria-label="Review applications for ' + esc(page.title) + '">' + Number(page.applicant_count || 0).toLocaleString() + '</button></td>' +
@@ -133,6 +142,7 @@
             content.querySelectorAll('[data-applicants]').forEach(button => button.onclick = () => loadApplications(pages.find(page => Number(page.id) === Number(button.dataset.applicants))));
             content.querySelectorAll('[data-status]').forEach(button => button.onclick = () => changePageStatus(pages.find(page => Number(page.id) === Number(button.dataset.status))));
             content.querySelectorAll('[data-copy]').forEach(button => button.onclick = () => copyLink(pages.find(page => Number(page.id) === Number(button.dataset.copy))));
+            content.querySelectorAll('[data-invite]').forEach(button => button.onclick = () => copyLink(pages.find(page => Number(page.id) === Number(button.dataset.invite)), true, true));
             content.querySelectorAll('[data-delete-page]').forEach(button => button.onclick = () => deletePage(pages.find(page => Number(page.id) === Number(button.dataset.deletePage))));
             content.querySelectorAll('[data-status]').forEach(button => {
                 const page = pages.find(item => Number(item.id) === Number(button.dataset.status));
@@ -162,13 +172,15 @@
                 '<label>Role description<textarea name="description" rows="8" minlength="20" maxlength="12000" required placeholder="Describe the role, responsibilities and essential qualifications.">' + esc(page?.description || '') + '</textarea></label>' +
                 '<section class="job-page-settings"><h4>Job details candidates will see</h4><div class="job-page-form-grid"><label>Work arrangement<select name="work_arrangement"><option value="unspecified">Not specified</option><option value="onsite">On-site</option><option value="hybrid">Hybrid</option><option value="remote">Remote</option></select></label>' +
                 '<label>Resume requirement<select name="resume_policy"><option value="either">Upload a CV or provide a link</option><option value="upload">CV upload required</option><option value="link">Resume link required</option></select></label></div>' +
-                '<label class="job-page-check"><input name="show_pay" type="checkbox" ' + (pay.show ? 'checked' : '') + '> Show compensation on the job page</label><div data-pay-fields class="job-page-form-grid"><label>Minimum pay<input name="pay_minimum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.minimum || '') + '"></label><label>Maximum pay<input name="pay_maximum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.maximum || '') + '"></label><label>Currency<input name="pay_currency" list="pay-currency-options" placeholder="AED" maxlength="3" pattern="[A-Za-z]{3}" value="' + esc(pay.currency || 'AED') + '" required><datalist id="pay-currency-options"><option>AED</option><option>SAR</option><option>USD</option><option>INR</option><option>GBP</option><option>EUR</option></datalist></label><label>Pay period<select name="pay_period"><option value="hour">Per hour</option><option value="day">Per day</option><option value="month">Per month</option><option value="year">Per year</option></select></label></div>' +
+                '<label class="job-page-check"><input name="show_pay" type="checkbox" ' + (pay.show ? 'checked' : '') + '> Show compensation on the job page</label><div data-pay-fields class="job-page-form-grid"><label>Minimum pay<input name="pay_minimum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.minimum || '') + '"></label><label>Maximum pay<input name="pay_maximum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.maximum || '') + '"></label><label>Currency<input name="pay_currency" list="pay-currency-options" placeholder="AED" maxlength="3" pattern="[A-Za-z]{3}" value="' + esc(pay.currency || 'AED') + '" required><datalist id="pay-currency-options"><option>AED</option><option>SAR</option><option>QAR</option><option>KWD</option><option>BHD</option><option>OMR</option><option>USD</option><option>INR</option><option>GBP</option><option>EUR</option></datalist></label><label>Pay period<select name="pay_period"><option value="hour">Per hour</option><option value="day">Per day</option><option value="month">Per month</option><option value="year">Per year</option></select></label></div>' +
                 '<label>Compensation note (optional)<input name="pay_note" maxlength="160" placeholder="e.g. Depending on experience" value="' + esc(pay.note || '') + '"></label></section>' +
                 '<section class="job-page-settings"><h4>Brand the application page</h4><div class="job-page-form-grid"><label>Banner headline<input name="banner_headline" maxlength="160" placeholder="e.g. Build what’s next with us" value="' + esc(banner.headline || '') + '"></label><label>Banner color<input name="banner_color" type="color" value="' + esc(banner.color || '#173b47') + '"></label></div><label>Banner image link (optional)<input name="banner_image_url" type="url" pattern="https://.+" maxlength="2048" placeholder="https://…" value="' + esc(banner.image_url || '') + '"></label><p class="workspace-muted">Use a publicly accessible HTTPS image link.</p></section>' +
                 '<fieldset class="job-page-settings job-page-field-options"><legend>Candidate information to collect</legend><div class="job-page-option-grid">' +
                 '<label class="job-page-check"><input name="field_phone" type="checkbox" ' + (fields.phone !== false ? 'checked' : '') + '> Phone</label><label class="job-page-check"><input name="field_location" type="checkbox" ' + (fields.location !== false ? 'checked' : '') + '> Current location</label><label class="job-page-check"><input name="field_experience" type="checkbox" ' + (fields.experience !== false ? 'checked' : '') + '> Years of experience</label><label class="job-page-check"><input name="field_linkedin" type="checkbox" ' + (fields.linkedin !== false ? 'checked' : '') + '> LinkedIn profile</label><label class="job-page-check"><input name="field_portfolio" type="checkbox" ' + (fields.portfolio === true ? 'checked' : '') + '> Portfolio link</label></div></fieldset>' +
                 '<section class="job-question-editor" aria-describedby="job-question-help"><div class="job-question-toolbar"><div><strong>Application questions</strong><span class="workspace-muted">Optional · up to six</span></div><button type="button" data-generate-questions class="workspace-button"><i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i>Draft with AI</button></div>' +
-                '<p id="job-question-help" class="workspace-muted">Questions stay optional for candidates. AI drafts use this role and your company’s other job pages; review them before use.</p><div data-question-list class="job-question-list"></div>' +
+                '<p id="job-question-help" class="workspace-muted">Questions stay optional for candidates. AI drafts use this role and your company’s other job pages; review them before use.</p>' +
+                    '<label>Gulf screening questions<select data-gulf-question><option value="">Add bilingual question</option></select></label>' +
+                    '<p class="workspace-muted">Candidates can switch between English and Arabic. Edited questions appear exactly as written.</p><div data-question-list class="job-question-list"></div>' +
                 '<div class="job-question-footer"><button type="button" data-add-question class="workspace-button"><i class="fas fa-plus" aria-hidden="true"></i>Add question</button><span data-question-count class="workspace-muted" aria-live="polite">0 of 6</span></div></section>' +
                 '<p class="workspace-muted">Applicants provide their contact details and CV. Applications are not automatically scored.</p><p data-error role="alert" class="workspace-inline-error hidden"></p></div>' +
                 '<footer><button type="button" data-close class="workspace-button">Cancel</button><button type="submit" class="workspace-button is-primary"><i class="fas fa-check" aria-hidden="true"></i>' + (editing ? 'Save changes' : 'Save draft') + '</button></footer></form></section>';
@@ -192,13 +204,31 @@
             const addQuestion = modal.querySelector('[data-add-question]');
             const questionCount = modal.querySelector('[data-question-count]');
             let questionValues = Array.isArray(page?.custom_questions) ? page.custom_questions.slice() : [];
+            const gulfPicker = modal.querySelector('[data-gulf-question]');
+            const topics = ['Availability & notice', 'Relocation', 'Work permit support', 'Expected salary'];
+            gulfQuestions.forEach((_, index) => gulfPicker.add(new Option(topics[index], String(index))));
+            function refreshGulfPicker() {
+                const current = new Set(questionValues.map(value => value.trim().replace(/\s+/g, ' ').toLowerCase()));
+                gulfPicker.disabled = questionValues.length >= 6;
+                gulfQuestions.forEach((pair, index) => {
+                    gulfPicker.options[index + 1].disabled = pair.some(value => current.has(value.toLowerCase()));
+                });
+            }
+            gulfPicker.onchange = () => {
+                const option = gulfPicker.selectedOptions[0];
+                if (!option?.value || option.disabled || gulfPicker.disabled) return;
+                questionValues.push(gulfQuestions[Number(option.value)][0]);
+                gulfPicker.value = '';
+                renderQuestionFields(questionValues.length - 1);
+            };
             form.elements.title.addEventListener('input', () => form.elements.title.setCustomValidity(''));
             form.elements.description.addEventListener('input', () => form.elements.description.setCustomValidity(''));
 
             function renderQuestionFields(focusIndex = null) {
-                questionList.innerHTML = questionValues.map((question, index) => '<div class="job-question-row"><label for="job-question-' + index + '"><span>Question ' + (index + 1) + '</span><textarea id="job-question-' + index + '" rows="2" maxlength="180" required data-question-index="' + index + '">' + esc(question) + '</textarea><span class="job-question-length" data-question-length="' + index + '">' + esc(String(question).length) + '/180</span></label><button type="button" data-remove-question="' + index + '" class="workspace-icon-button is-danger" aria-label="Remove question ' + (index + 1) + '" title="Remove question"><i class="fas fa-trash" aria-hidden="true"></i></button></div>').join('');
+                questionList.innerHTML = questionValues.map((question, index) => '<div class="job-question-row"><label for="job-question-' + index + '"><span>Question ' + (index + 1) + '</span><textarea dir="auto" id="job-question-' + index + '" rows="2" maxlength="180" required data-question-index="' + index + '">' + esc(question) + '</textarea><span class="job-question-length" data-question-length="' + index + '">' + esc(String(question).length) + '/180</span></label><button type="button" data-remove-question="' + index + '" class="workspace-icon-button is-danger" aria-label="Remove question ' + (index + 1) + '" title="Remove question"><i class="fas fa-trash" aria-hidden="true"></i></button></div>').join('');
                 questionCount.textContent = questionValues.length + ' of 6';
                 addQuestion.disabled = questionValues.length >= 6;
+                refreshGulfPicker();
                 if (focusIndex !== null) questionList.querySelector('[data-question-index="' + focusIndex + '"]')?.focus();
             }
 
@@ -229,6 +259,7 @@
                 if (!input) return;
                 const index = Number(input.dataset.questionIndex);
                 questionValues[index] = input.value;
+                refreshGulfPicker();
                 const length = questionList.querySelector('[data-question-length="' + index + '"]');
                 if (length) length.textContent = input.value.length + '/180';
                 input.setCustomValidity('');
@@ -451,16 +482,21 @@
             } catch (error) { notify(error.message, 'error'); }
         }
 
-        async function copyLink(page, showNotice = true) {
-            if (!page?.public_url) return;
+        async function copyLink(page, showNotice = true, bilingual = false) {
+            if (!page?.public_url || page.status !== 'published') return;
             const link = location.origin + page.public_url;
-            try { await navigator.clipboard.writeText(link); if (showNotice) notify('Application link copied.'); }
+            const role = [page.title, page.location].filter(Boolean).join(' | ').replace(/\s+/g, ' ');
+            const text = bilingual ? [role, '', 'Apply in English:', link + '?lang=en', '', 'للتقديم بالعربية:', link + '?lang=ar'].join('\n') : link;
+            let copied = false;
+            try { await navigator.clipboard.writeText(text); copied = true; }
             catch (_) {
-                const input = document.createElement('input'); input.value = link; input.setAttribute('readonly','');
+                const input = document.createElement('textarea'); input.value = text; input.setAttribute('readonly','');
                 input.className = 'job-copy-fallback'; document.body.append(input); input.select();
-                const copied = document.execCommand('copy'); input.remove();
-                if (showNotice) notify(copied ? 'Application link copied.' : 'Open the page preview and copy its address.', copied ? 'success' : 'error');
+                try { copied = document.execCommand?.('copy'); } catch (_) { copied = false; }
+                finally { input.remove(); }
             }
+            if (showNotice && copied) notify(bilingual ? 'English and Arabic invitation copied.' : 'Application link copied.');
+            if (showNotice && !copied) notify('Allow clipboard access and try again.', 'error');
         }
 
         async function loadApplications(page, offset = 0) {
@@ -556,7 +592,112 @@
         return () => { disposed = true; sequence++; window.removeEventListener('job-application-interview-scheduled', onInterviewScheduled); document.querySelectorAll('[data-job-page-dialog],[data-question-preview]').forEach(modal => modal.remove()); };
     }
 
+    function applicationLanguage(root) {
+        const button = document.getElementById('application-language');
+        const selected = new URLSearchParams(location.search).get('lang');
+        let arabic = selected === 'ar' || (selected !== 'en' && /^ar(?:-|$)/i.test(navigator.language));
+        const listeners = [];
+        const t = (en, ar) => arabic ? ar : en;
+        function refresh() {
+            document.documentElement.lang = t('en', 'ar');
+            document.documentElement.dir = t('ltr', 'rtl');
+            if (button) {
+                button.hidden = false;
+                button.lang = t('ar', 'en');
+                button.textContent = t('العربية', 'English');
+            }
+            listeners.forEach(update => update());
+        }
+        if (button) button.onclick = () => {
+            arabic = !arabic;
+            refresh();
+            const url = new URL(location.href);
+            url.searchParams.set('lang', t('en', 'ar'));
+            try { history.replaceState(history.state, '', url); } catch (_) { /* Embedded preview */ }
+        };
+        refresh();
+        // Change copy in place: replacing the form would clear the file picker.
+        function bind(selector, translation) {
+            const node = root.querySelector(selector)?.firstChild;
+            if (!node || node.nodeType !== Node.TEXT_NODE) return;
+            const original = node.nodeValue;
+            listeners.push(() => { node.nodeValue = t(original, translation); });
+            node.nodeValue = t(original, translation);
+        }
+        bind('.application-loading', 'جارٍ تحميل تفاصيل الوظيفة…');
+        return {t, bind, refresh, listeners};
+    }
+
+    function localizeApplication(root, language, page, settings, previewMode) {
+        const {t, bind, listeners} = language;
+        const fields = {
+            name:'الاسم الكامل ', email:'البريد الإلكتروني ', phone:'رقم الهاتف', location:'مكان الإقامة الحالي',
+            experience:'سنوات الخبرة', linkedin:'الملف الشخصي على LinkedIn', portfolio:'معرض الأعمال أو نماذج منها',
+            cv:'تحميل السيرة الذاتية', 'resume-url':'رابط السيرة الذاتية'
+        };
+        for (const [key, label] of Object.entries(fields)) bind('label[for="candidate-' + key + '"]', label);
+        bind('.application-form h2', 'التقدم لهذه الوظيفة');
+        bind('.application-resume h3', 'السيرة الذاتية');
+        bind('.application-file span', 'اختيار ملف');
+        const file = root.querySelector('#candidate-cv');
+        const showFilename = () => {
+            root.querySelector('.application-file bdi').textContent = file.files?.[0]?.name || t('No file selected', 'لم يتم اختيار ملف');
+        };
+        file.addEventListener('change', showFilename);
+        listeners.push(showFilename);
+        bind('[data-resume-upload] .application-help', 'ملف PDF أو Word بحجم لا يتجاوز 10 ميغابايت.');
+        bind('[data-resume-link] .application-help', 'استخدم رابط HTTPS يتيح لفريق التوظيف الاطلاع على سيرتك الذاتية.');
+        bind('.application-consent span', 'أوافق على استخدام إيفورتس سوليوشنز لبياناتي وسيرتي الذاتية لأغراض التوظيف. قد تُراجع السير الذاتية المرفوعة بمساعدة أدوات الذكاء الاصطناعي، لكن قرارات التوظيف يتخذها أشخاص.');
+        bind('.application-preview-note strong', 'معاينة فقط');
+        bind('.application-preview-note a', 'العودة إلى صفحات الوظائف');
+        bind('[data-preview-message]', 'هذه الصفحة لا تستقبل الطلبات.');
+        bind('[data-resume-help]', settings.resume_policy === 'upload' ? 'يرجى تحميل ملف السيرة الذاتية للتقدم لهذه الوظيفة.'
+            : settings.resume_policy === 'link' ? 'أضف رابط HTTPS عامًا لسيرتك الذاتية.' : 'حمّل سيرتك الذاتية أو أضف رابطًا لها. يمكنك تقديم الاثنين معًا.');
+        root.querySelectorAll('[data-title],[data-description],[data-banner-headline],[data-company],input:not([type])')
+            .forEach(node => { node.dir = 'auto'; });
+        root.querySelectorAll('input[type=email],input[type=tel],input[type=url],input[type=number]')
+            .forEach(input => { input.dir = 'ltr'; });
+
+        const employment = new Map([['Full-time','دوام كامل'],['Part-time','دوام جزئي'],['Contract','تعاقد'],
+            ['Temporary','مؤقت'],['Internship','تدريب'],['Freelance','عمل حر'],['Fixed-term','محدد المدة']]);
+        const pay = settings.pay || {};
+        const payBox = root.querySelector('[data-pay]');
+        listeners.push(() => {
+            document.title = (previewMode ? t('Preview: ', 'معاينة: ') : '') + page.title + ' | Efforts Solutions';
+            const arrangement = {onsite:t('On-site','حضوري'), hybrid:t('Hybrid','هجين'), remote:t('Remote','عن بُعد')};
+            root.querySelector('[data-meta]').textContent = [page.location, t(page.employment_type,
+                employment.get(page.employment_type) || page.employment_type), arrangement[settings.work_arrangement]].filter(Boolean).join(' · ');
+            if (!pay.show) return;
+            const amount = value => {
+                try { return new Intl.NumberFormat('en', {style:'currency', currency:pay.currency,
+                    currencyDisplay:'code', minimumFractionDigits:0, maximumFractionDigits:2}).format(Number(value)); }
+                catch (_) { return String(value) + ' ' + String(pay.currency || ''); }
+            };
+            const range = pay.minimum && pay.maximum ? t('', 'من ') + amount(pay.minimum) + t(' – ', ' إلى ') + amount(pay.maximum)
+                : pay.minimum ? t('From ', 'ابتداءً من ') + amount(pay.minimum) : pay.maximum ? t('Up to ', 'حتى ') + amount(pay.maximum) : '';
+            const period = {hour:t('per hour','في الساعة'),day:t('per day','يوميًا'),month:t('per month','شهريًا'),year:t('per year','سنويًا')};
+            payBox.textContent = [range ? range + ' ' + (period[pay.period] || period.month) : '', pay.note].filter(Boolean).join(' · ');
+            payBox.hidden = !payBox.textContent;
+        });
+    }
+
+    function arabicApplicationError(error) {
+        if (error.status === 409) return 'تم تحديث إعلان الوظيفة. احتفظ بنسخة من إجاباتك ثم أعد تحميل الصفحة لمراجعة النموذج الجديد.';
+        if ([404, 410].includes(error.status)) return 'لم تعد هذه الصفحة تستقبل الطلبات.';
+        if (error.status === 429) return 'يرجى الانتظار قليلًا قبل إعادة المحاولة.';
+        if (error.status === 413) return 'حجم الملف كبير جدًا. اختر ملفًا لا يتجاوز 10 ميغابايت.';
+        if (error.status === 422) {
+            if (/LinkedIn/i.test(error.message)) return 'أدخل رابطًا صحيحًا لصفحتك على LinkedIn أو اترك الحقل فارغًا.';
+            if (/name and a valid email/i.test(error.message)) return 'أدخل اسمك وبريدًا إلكترونيًا صحيحًا.';
+            if (/link/i.test(error.message)) return 'تحقق من الروابط واستخدم روابط HTTPS عامة.';
+            return 'راجع البيانات وملف السيرة الذاتية ثم أعد المحاولة.';
+        }
+        return 'تعذر تأكيد إرسال طلبك. يرجى إعادة المحاولة.';
+    }
+
     async function initPublicApplicationPage(root) {
+        const language = applicationLanguage(root);
+        const {t, bind} = language;
         const token = root.dataset.publicToken || '';
         const previewPageId = root.dataset.previewPageId || '';
         const previewMode = Boolean(previewPageId);
@@ -571,9 +712,8 @@
             const settings = page.application_settings || {};
             const banner = settings.banner || {};
             const fields = settings.fields || {};
-            const pay = settings.pay || {};
             const resumePolicy = settings.resume_policy || 'either';
-            root.innerHTML = (previewMode ? '<aside class="application-preview-note" role="status"><span><strong>Preview only</strong> · This page is not accepting applications.</span><a href="/#/jobApplications">Back to job pages</a></aside>' : '') +
+            root.innerHTML = (previewMode ? '<aside class="application-preview-note" role="status"><span><strong>Preview only</strong> · <span data-preview-message>This page is not accepting applications.</span></span><a href="/#/jobApplications">Back to job pages</a></aside>' : '') +
                 '<section class="application-banner" data-banner hidden><img data-banner-image alt="" referrerpolicy="no-referrer" hidden><div class="application-banner-content"><p data-banner-headline></p></div></section>' +
                 '<section class="application-heading"><p class="application-eyebrow" data-company></p><h1 data-title></h1><p class="application-meta" data-meta></p><p class="application-pay" data-pay hidden></p></section>' +
                 '<section class="application-description" data-description></section><section class="application-form"><h2>Apply for this role</h2><div data-alert class="application-alert" role="alert" hidden></div>' +
@@ -584,15 +724,11 @@
                 '<div class="application-field" data-field="experience"><label for="candidate-experience">Years of experience</label><input id="candidate-experience" name="years_experience" type="number" min="0" max="80" step="0.5" inputmode="decimal"></div>' +
                 '<div class="application-field" data-field="linkedin"><label for="candidate-linkedin">LinkedIn profile</label><input id="candidate-linkedin" name="linkedin_url" type="url" placeholder="https://www.linkedin.com/in/…" maxlength="500" pattern="https://.+"></div>' +
                 '<div class="application-field" data-field="portfolio"><label for="candidate-portfolio">Portfolio or work samples</label><input id="candidate-portfolio" name="portfolio_url" type="url" placeholder="https://…" maxlength="2048" pattern="https://.+"></div></div>' +
-                '<div data-questions></div><section class="application-resume"><h3>Resume</h3><p class="application-help" data-resume-help></p><div class="application-field" data-resume-upload><label for="candidate-cv">Upload your CV or resume</label><input id="candidate-cv" name="file" type="file" accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"><p class="application-help">PDF or Word document, up to 10 MB.</p></div><div class="application-field" data-resume-link><label for="candidate-resume-url">Resume link</label><input id="candidate-resume-url" name="resume_url" type="url" pattern="https://.+" maxlength="2048" placeholder="https://…"><p class="application-help">Use a public HTTPS link and allow the hiring team to view it.</p></div></section>' +
+                '<div data-questions></div><section class="application-resume"><h3>Resume</h3><p class="application-help" data-resume-help></p><div class="application-field" data-resume-upload><label for="candidate-cv">Upload your CV or resume</label><div class="application-file"><span aria-hidden="true">Choose file</span><bdi aria-hidden="true"></bdi><input id="candidate-cv" name="file" type="file" accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"></div><p class="application-help">PDF or Word document, up to 10 MB.</p></div><div class="application-field" data-resume-link><label for="candidate-resume-url">Resume link</label><input id="candidate-resume-url" name="resume_url" type="url" pattern="https://.+" maxlength="2048" placeholder="https://…"><p class="application-help">Use a public HTTPS link and allow the hiring team to view it.</p></div></section>' +
                 '<label class="application-consent"><input name="consent" type="checkbox" required><span>I agree that Efforts Solutions may use my details and the resume I provide for recruitment. Uploaded CVs may be reviewed with AI-assisted tools, but hiring decisions are made by people.</span></label>' +
                 '<label class="application-honeypot" aria-hidden="true">Company website<input name="company_website" tabindex="-1" autocomplete="off"></label><button class="application-submit" type="submit">Submit application</button></form></section>';
             root.querySelector('[data-company]').textContent = page.company_name || 'Efforts Solutions';
             root.querySelector('[data-title]').textContent = page.title;
-            document.title = (previewMode ? 'Preview: ' : '') + page.title + ' | Efforts Solutions';
-            const arrangementLabels = {onsite:'On-site',hybrid:'Hybrid',remote:'Remote'};
-            root.querySelector('[data-meta]').textContent = [page.location, page.employment_type,
-                arrangementLabels[settings.work_arrangement]].filter(Boolean).join(' · ');
             root.querySelector('[data-description]').textContent = page.description;
             const bannerHost = root.querySelector('[data-banner]');
             const bannerHeadline = root.querySelector('[data-banner-headline]');
@@ -603,18 +739,6 @@
                 if (banner.headline) bannerHeadline.textContent = banner.headline;
                 else bannerHeadline.hidden = true;
                 if (banner.image_url) { bannerImage.src = banner.image_url; bannerImage.hidden = false; }
-            }
-            const payBox = root.querySelector('[data-pay]');
-            if (pay.show) {
-                const formatPay = amount => {
-                    try { return new Intl.NumberFormat(undefined,{style:'currency',currency:pay.currency,maximumFractionDigits:2}).format(Number(amount)); }
-                    catch (_) { return String(amount) + ' ' + String(pay.currency || ''); }
-                };
-                const range = pay.minimum && pay.maximum ? formatPay(pay.minimum) + ' – ' + formatPay(pay.maximum)
-                    : pay.minimum ? 'From ' + formatPay(pay.minimum) : pay.maximum ? 'Up to ' + formatPay(pay.maximum) : '';
-                const period = {hour:'hour',day:'day',month:'month',year:'year'}[pay.period] || 'month';
-                payBox.textContent = [range ? range + ' per ' + period : '', pay.note || ''].filter(Boolean).join(' · ');
-                payBox.hidden = !payBox.textContent;
             }
             for (const [key, enabled] of Object.entries({phone:fields.phone !== false,location:fields.location !== false,
                 experience:fields.experience !== false,linkedin:fields.linkedin !== false,portfolio:fields.portfolio === true})) {
@@ -636,34 +760,49 @@
             const questionHost = root.querySelector('[data-questions]');
             questions.forEach((question, index) => {
                 const wrapper = document.createElement('div'); wrapper.className = 'application-field application-question';
-                const label = document.createElement('label'); label.htmlFor = 'application-question-' + index; label.textContent = question + ' (optional)';
+                const label = document.createElement('label'); label.htmlFor = 'application-question-' + index; label.dir = 'auto';
+                const preset = gulfQuestions.find(pair => pair[0] === question);
+                language.listeners.push(() => {
+                    label.textContent = (preset ? t(...preset) : question) + t(' (optional)', ' (اختياري)');
+                });
                 const input = document.createElement('input'); input.id = label.htmlFor; input.dataset.question = String(index); input.maxLength = 1000; input.autocomplete = 'off';
                 wrapper.append(label, input); questionHost.append(wrapper);
             });
             const form = root.querySelector('[data-form]'), errorBox = root.querySelector('[data-alert]');
+            localizeApplication(root, language, page, settings, previewMode);
+            let lastError;
             const validateResume = () => {
                 const file = uploadInput.files?.[0];
                 let message = '';
-                if (file && !/\.(pdf|doc|docx)$/i.test(file.name)) message = 'Choose a PDF or Word CV (.pdf, .doc or .docx).';
-                else if (file && file.size > 10 * 1024 * 1024) message = 'Choose a CV smaller than or equal to 10 MB.';
-                else if (resumePolicy === 'either' && !file && !linkInput.value.trim()) message = 'Upload a CV or provide a resume link.';
+                if (file && !/\.(pdf|doc|docx)$/i.test(file.name)) message = t('Choose a PDF or Word CV (.pdf, .doc or .docx).', 'اختر ملف سيرة ذاتية بصيغة PDF أو Word.');
+                else if (file && file.size > 10 * 1024 * 1024) message = t('Choose a CV smaller than or equal to 10 MB.', 'اختر ملفًا لا يتجاوز 10 ميغابايت.');
+                else if (resumePolicy === 'either' && !file && !linkInput.value.trim()) message = t('Upload a CV or provide a resume link.', 'حمّل سيرتك الذاتية أو أضف رابطًا لها.');
                 uploadInput.setCustomValidity(message);
             };
             uploadInput.addEventListener('change', validateResume);
             linkInput.addEventListener('input', validateResume);
             if (previewMode) {
                 form.querySelectorAll('input,textarea,select,button').forEach(control => { control.disabled = true; });
-                form.querySelector('[type="submit"]').textContent = 'Preview only';
             }
+            const submit = form.querySelector('[type=submit]');
+            language.listeners.push(() => {
+                if (uploadInput.validity.customError) validateResume();
+                submit.textContent = previewMode ? t('Preview only','معاينة فقط')
+                    : form.dataset.submitting ? t('Submitting…','جارٍ الإرسال…') : t('Submit application','إرسال الطلب');
+                if (lastError) errorBox.textContent = t(lastError.message || 'Your application could not be sent. Please try again.', arabicApplicationError(lastError));
+            });
+            language.refresh();
             form.addEventListener('submit', async event => {
                 event.preventDefault(); errorBox.hidden = true;
                 if (previewMode || form.dataset.submitting === 'true') return;
                 validateResume();
                 if (!form.reportValidity()) return;
-                const submit = form.querySelector('[type=submit]');
                 form.dataset.submitting = 'true'; form.setAttribute('aria-busy','true');
-                submit.disabled = true; submit.textContent = 'Submitting…';
+                submit.disabled = true; submit.textContent = t('Submitting…','جارٍ الإرسال…');
                 const formData = new FormData(form);
+                const phone = formData.get('phone');
+                if (phone) formData.set('phone', phone.replace(/[٠-٩۰-۹]/g, digit =>
+                    String(digit.charCodeAt(0) - (digit >= '۰' ? 0x06f0 : 0x0660))));
                 const candidateAnswers = {};
                 form.querySelectorAll('[data-question]').forEach(input => {
                     if (input.value.trim()) candidateAnswers[input.dataset.question] = input.value.trim();
@@ -677,13 +816,16 @@
                     done.setAttribute('role','status'); done.setAttribute('aria-live','polite');
                     const heading = document.createElement('strong'); heading.textContent = 'Application received';
                     const message = document.createElement('p'); message.textContent = 'Thank you for applying. Your details and resume information have been shared with the hiring team.';
-                    done.append(heading,message); done.tabIndex = -1; form.replaceWith(done); done.focus();
+                    done.append(heading,message); done.tabIndex = -1; form.replaceWith(done);
+                    bind('.is-success strong', 'تم استلام طلبك');
+                    bind('.is-success p', 'شكرًا لتقديم طلبك. تمت مشاركة بياناتك ومعلومات سيرتك الذاتية مع فريق التوظيف.');
+                    done.focus();
                 } catch (failure) {
-                    errorBox.textContent = failure.message || 'Your application could not be sent. Please try again.';
+                    lastError = failure;
                     errorBox.className = 'application-alert is-error'; errorBox.hidden = false;
-                    errorBox.tabIndex = -1; errorBox.focus();
                     delete form.dataset.submitting; form.removeAttribute('aria-busy');
-                    submit.disabled = false; submit.textContent = 'Submit application';
+                    submit.disabled = false; language.refresh();
+                    errorBox.tabIndex = -1; errorBox.focus();
                 }
             });
         } catch (error) {
@@ -691,8 +833,12 @@
             root.innerHTML = unavailable
                 ? '<section class="application-unavailable"><h1>This application page is unavailable</h1><p>This job may have closed or the link may no longer be active.</p></section>'
                 : '<section class="application-unavailable"><h1>Could not load the application</h1><p role="alert"></p><button type="button" class="application-submit">Try again</button></section>';
+            bind('h1', unavailable ? 'صفحة التقديم غير متاحة' : 'تعذر تحميل صفحة التقديم');
+            if (unavailable) bind('p', 'قد يكون التقديم قد انتهى أو أن الرابط لم يعد صالحًا.');
             if (!unavailable) {
                 root.querySelector('[role="alert"]').textContent = error.message;
+                bind('[role="alert"]', 'تعذر الاتصال بصفحة التقديم. يرجى إعادة المحاولة.');
+                bind('button', 'إعادة المحاولة');
                 root.querySelector('button').onclick = event => {
                     event.currentTarget.disabled = true;
                     initPublicApplicationPage(root);

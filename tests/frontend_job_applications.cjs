@@ -124,6 +124,16 @@ async function run() {
     const workspace = manager.document.getElementById('job-applications-workspace');
     const dispose = manager.JobApplications.mount(workspace);
     await flush();
+    let invitation;
+    manager.navigator.clipboard = {writeText: async text => { invitation = text; }};
+    workspace.querySelector('[data-invite="11"]').click();
+    await flush();
+    const publicLink = 'https://app.example.invalid/apply/' + 'b'.repeat(42);
+    assert.equal(invitation, 'Platform Engineer | Remote\n\nApply in English:\n' + publicLink +
+        '?lang=en\n\nللتقديم بالعربية:\n' + publicLink + '?lang=ar');
+    workspace.querySelector('[data-copy="11"]').click();
+    await flush();
+    assert.equal(invitation, publicLink);
     assert.match(workspace.textContent, /1 CV needs indexing/);
     assert.match(workspace.querySelector('[title="Preview candidate page"]').href,
         /\/job-application-pages\/11\/preview$/);

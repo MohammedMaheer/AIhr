@@ -38,3 +38,19 @@ def test_candidate_keyword_shortcut_preserves_final_strict_results(monkeypatch, 
     baseline_rows = [{'gemini_analysis': deepcopy(baseline)}]
     candidate_rows = [{'gemini_analysis': deepcopy(candidate)}] if candidate['success'] else []
     assert apply_criteria_to_results(candidate_rows, criteria, strict=True) == apply_criteria_to_results(baseline_rows, criteria, strict=True)
+
+
+@pytest.mark.parametrize("query", ["at least 4 years of experience", "خبرة لا تقل عن ٤ سنوات"])
+def test_corroborated_months_used_before_keyword_budget(monkeypatch, query):
+    text = "4+ years of experience\nWork history\nAnalyst Jan 2020 - Jan 2022\nManager Mar 2023 - Jan 2025"
+    raw = {"candidate_overview": {"experience_years": "5 years"},
+           "score_breakdown": {"primary_competency": {"score": 88}}}
+    generate = MagicMock(return_value=SimpleNamespace(text=json.dumps(raw)))
+    monkeypatch.setattr(main, "gemini_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    keyword = MagicMock()
+    monkeypatch.setattr(main, "_match_candidate_keywords", keyword)
+    result = asyncio.run(main.analyze_resume_with_hr_scorecard(
+        text, query, standardized_keywords=["SQL"], strict_criteria=parse_search_criteria(query)))
+    assert result["scorecard_type"] == "criteria_rejected_before_keywords"
+    assert "3 years 10 months" in generate.call_args.kwargs["contents"][0].parts[0].text
+    keyword.assert_not_called()

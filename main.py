@@ -104,7 +104,7 @@ from google.protobuf import timestamp_pb2
 from search_criteria import parse_search_criteria, apply_criteria_to_results
 from services.llm_cache import PreparationCache
 from services.search_reuse import SearchReuse
-from services.assessment_context import assessment_prompt
+from services.assessment_context import assessment_prompt, employment_months, experience_label, ground_experience
 from services.document_validation import validate_docx_archive
 from services.resume_folders import normalize_folders, source_in_folders
 from services.resume_filters import normalize_filters
@@ -3910,6 +3910,12 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
                 resume_content=_untrusted_prompt_data(resume_content, "resume")
             ))
 
+            months = employment_months(resume_content)
+            if months:
+                hr_scorecard_prompt = (
+                    f"Use {experience_label(months)} for total employment, calculated from corroborated CV dates. "
+                    "Relevant experience cannot exceed this total.\n" + hr_scorecard_prompt
+                )
             contents = [
                 types.Content(
                     role="user",
@@ -4138,6 +4144,7 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
 
                 try:
                     scorecard_json = json.loads(clean_text)
+                    ground_experience(scorecard_json, months)
                     if standardized_keywords and strict_criteria is not None:
                         _sanitize_scorecard_identity(scorecard_json, file_path)
                         if _assessment_rejected_before_keywords(scorecard_json, strict_criteria):

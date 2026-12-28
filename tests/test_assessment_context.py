@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services.assessment_context import assessment_prompt
+from services.assessment_context import assessment_prompt, employment_months, ground_experience
+from vps_local.profile_extractor import extract_years_from_text
 from services.scorecard_cache import signature
 
 
@@ -31,3 +32,48 @@ def test_reference_month_uses_utc_and_rejects_ambiguous_naive_dates():
     assert 'Reference month (UTC): 2026-11.' in assessment_prompt('template', now=now)
     with pytest.raises(ValueError):
         assessment_prompt('template', now=datetime(2026, 11, 14))
+
+
+def test_months_match_separately_extracted_durations_not_the_longest_job():
+    text = """WORK HISTORY
+    Systems Administrator, 03/2023 to Current
+    Support Technician, 01/2019 to
+    07/2021
+    2 years and 6 months
+    3 years and 9 months
+    EDUCATION
+    Diploma 01/2020 to 12/2020"""
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert employment_months(text, now=now) == 75
+    assert employment_months(text.replace("6 months", "8 months"), now=now) is None
+
+
+def test_same_months_count_once_and_gaps_do_not_count():
+    text = """4 years of experience
+    PROFESSIONAL EXPERIENCE
+    Developer Jan 2018 - Jan 2020
+    Analyst Jan 2019 - Jan 2021
+    Engineer Feb 2023 - Dec 2023
+    Certifications
+    Engineer Apr 2024 - Dec 2028"""
+    assert employment_months(text) == 46
+    assert extract_years_from_text(text) == pytest.approx(46 / 12)
+    card = {"candidate_overview": {"experience_years": "6.3 years"},
+            "experience_fit_analysis": {"relevant_experience": "6 years", "total_years": 7}}
+    ground_experience(card, 46)
+    assert card["candidate_overview"]["experience_years"] == "3 years 10 months"
+    fit = card["experience_fit_analysis"]
+    assert fit["candidate_total_experience"] == fit["total_years"] == "3 years 10 months"
+    assert fit["relevant_experience"] == "Not provided"
+
+
+@pytest.mark.parametrize("extra", [
+    "Engineer 2012 - 2013", "Internship Analyst Oct 2015 to Mar 2016",
+    "Manager Aug 2022 - Aug 2021", "Consultant 05/2025 to 06/2090",
+])
+def test_incomplete_histories_do_not_override_existing_totals(extra):
+    text = "3 years of experience\nWork experience\nAnalyst Jan 2020 - Jan 2021\nManager Jan 2021 - Jan 2023\n"
+    assert employment_months(text) == 36
+    assert employment_months(text + extra) is None
+    assert employment_months(text.replace("3 years", "9 years")) is None
+    assert employment_months(text.replace("Work experience", "Training")) is None

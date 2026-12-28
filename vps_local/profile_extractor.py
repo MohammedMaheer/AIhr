@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from services import gulf_search
+from services.assessment_context import employment_months
 from search_criteria import (
     KNOWN_PLACES,
     LOCATION_COUNTRY_CITIES,
@@ -259,6 +260,9 @@ def extract_location_from_text(text: str) -> str:
 
 
 def extract_years_from_text(text: str) -> Optional[float]:
+    months = employment_months(text)
+    if months:
+        return months / 12
     lower = (text or "").lower()
     candidates: list[float] = []
     for m in re.finditer(r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b(?:\s+(\d{1,2})\s*months?\b)?", lower):

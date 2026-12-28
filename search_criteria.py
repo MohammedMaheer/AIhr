@@ -20,7 +20,7 @@ import re
 import math
 from dataclasses import dataclass, field, asdict
 from typing import Any, Optional
-from services import requirements_logic
+from services import gulf_search, requirements_logic
 
 
 # Penalty (in score points) per missed criterion. Tuned so that missing
@@ -70,7 +70,7 @@ LOCATION_SYNONYMS = [
 # "UAE" without any city specified -- that's handled in `_location_match`.)
 LOCATION_COUNTRY_CITIES: dict[str, set[str]] = {
     "uae": {"dubai", "abu dhabi", "sharjah", "ajman", "fujairah",
-            "ras al khaimah", "umm al quwain"},
+            "ras al khaimah", "umm al quwain", "al ain"},
     "saudi arabia": {"riyadh", "jeddah", "dammam", "mecca", "medina",
                      "khobar", "tabuk", "abha"},
     "ksa": {"riyadh", "jeddah", "dammam", "mecca", "medina"},
@@ -247,7 +247,7 @@ _LOCATION_PATTERNS = [
     # "in the UAE", "in the United States"
     r"\bin\s+the\s+([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # "in Dubai area/region/city"
-    r"\bin\s+([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2})\s+(?:area|region|city|preferred)",
+    r"\bin\s+(?!kuwait\s+city\b)([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2})\s+(?:area|region|city|preferred)",
     # "location: Dubai"
     r"\blocation\s*[:=]\s*([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # "must be in X", "should be in X", "on-site at X"
@@ -386,6 +386,7 @@ def parse_search_criteria(query: str) -> SearchCriteria:
     if not query:
         return SearchCriteria()
 
+    query = gulf_search.search_text(query)
     q = query.lower()
     crit = SearchCriteria()
 
@@ -511,7 +512,8 @@ def parse_search_criteria(query: str) -> SearchCriteria:
             loc = _norm(m.group(1))
             loc = re.split(r'\s+(?:with|who|having|but|not|excluding|requiring|skills?|experience|speaks?|fluent)\b', loc, maxsplit=1)[0]
             # Strip trailing words that aren't part of the location
-            loc = re.sub(r"\s+(?:area|region|city|preferred|only)\s*$", "", loc)
+            if loc != "kuwait city":
+                loc = re.sub(r"\s+(?:area|region|city|preferred|only)\s*$", "", loc)
             # Reject if it just turned into a language we already captured,
             # is too long, or looks like English grammar rather than a place.
             if (loc
@@ -671,7 +673,7 @@ def _parse_years_string(raw: str) -> Optional[float]:
     """
     if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
         return None
-    text = str(raw).lower().strip()
+    text = gulf_search.experience(str(raw).lower().strip())
     if not text or len(text)>4000 or uncertain_language(text):
         return None
 
@@ -786,7 +788,8 @@ def _extract_candidate_languages(analysis: dict) -> list[str]:
             langs.extend(x for x in raw if isinstance(x, str))
         elif isinstance(raw, str):
             langs.extend(re.split(r"[,;/]| and ", re.sub(r"\bn/a\b", "unknown", raw, flags=re.I)))
-    return [_norm(x) for x in langs if x and not uncertain_language(x)]
+    return [_norm(x) for item in langs for x in gulf_search.evidence(item, languages=True)
+            if x and not uncertain_language(x)]
 
 
 def _extract_candidate_location(analysis: dict) -> str:
@@ -795,7 +798,7 @@ def _extract_candidate_location(analysis: dict) -> str:
         co = sc.get("candidate_overview")
         co = co if isinstance(co, dict) else {}
         location = co.get('location')
-        return _norm(location) if isinstance(location, str) else ''
+        return _norm(gulf_search.location(location)) if isinstance(location, str) else ''
     return ""
 
 
@@ -825,7 +828,7 @@ def _extract_candidate_skills(analysis: dict) -> list[str]:
             items = [x for x in val if isinstance(x, str)]
         elif isinstance(val, str):
             items = re.split(r"[,;/]|\s+and\s+", val)
-        for item in items:
+        for item in (term for value in items for term in gulf_search.evidence(value)):
             t = _norm(item)
             if t and t not in seen:
                 seen.add(t)

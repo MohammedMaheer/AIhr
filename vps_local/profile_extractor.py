@@ -13,6 +13,7 @@ import re
 from decimal import Decimal
 from typing import Any, Optional
 
+from services import gulf_search
 from search_criteria import (
     KNOWN_PLACES,
     LOCATION_COUNTRY_CITIES,
@@ -107,7 +108,7 @@ def parse_years(value: Any) -> Optional[float]:
 def clean_location(value: Any) -> str:
     if value is None:
         return ""
-    text = str(value).strip()
+    text = gulf_search.location(str(value).strip())
     if not text:
         return ""
     lowered = text.lower()
@@ -158,8 +159,8 @@ def _dedupe_languages(items: list[str], limit: int = 20) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     languages = sorted(SPOKEN_LANGUAGES, key=len, reverse=True)
-    for item in items:
-        value = _norm(str(item))
+    for item in (term for value in items for term in gulf_search.evidence(str(value), languages=True)):
+        value = _norm(item)
         if not value or _is_uncertain_language_value(value):
             continue
         for lang in languages:
@@ -288,14 +289,27 @@ def extract_skills_from_text(text: str) -> list[str]:
     return _dedupe(found)
 
 
+def _with_declared_fields(profile, text):
+    fields = gulf_search.declared_fields(text)
+    if not fields:
+        return profile
+    if fields.get("location"):
+        profile["candidate_location"] = clean_location(fields["location"])
+    if profile["candidate_years"] is None and fields.get("experience"):
+        profile["candidate_years"] = _parse_years_string(fields["experience"])
+    profile["candidate_languages"] = _dedupe_languages(profile["candidate_languages"] + fields.get("languages", []))
+    profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + fields.get("skills", []))
+    return profile
+
+
 def profile_from_text(text: str, source: str = "text") -> dict[str, Any]:
-    return {
+    return _with_declared_fields({
         "candidate_years": extract_years_from_text(text),
         "candidate_location": extract_location_from_text(text),
         "candidate_languages": extract_languages_from_text(text),
         "candidate_skills": extract_skills_from_text(text),
         "profile_source": source,
-    }
+    }, text)
 
 
 def _scorecard_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
@@ -400,6 +414,16 @@ def profile_from_row(row: dict[str, Any], required_skills: Optional[list[str]] =
                     else extract_contact_city(text))
     if contact_city and not _location_match(contact_city, profile['candidate_location']):
         profile['candidate_location'] = contact_city
+    # Partial legacy indexes may contain only skills. Recover explicitly labelled
+    # fields without treating a language mentioned in a project as proficiency.
+    if profile["candidate_years"] is None or not profile["candidate_languages"]:
+        for match in re.finditer(r"^(?:total )?(experience|languages?)\s*[:\-][ \t]*([^\r\n]{1,180})",
+                                 text[:24000], re.I | re.M):
+            if match[1].lower() == "experience":
+                if profile["candidate_years"] is None and re.match(r"\d{1,2}(?:\.\d+)?\+?\s*years?\b", match[2], re.I):
+                    profile["candidate_years"] = _parse_years_string(match[2])
+            elif not profile["candidate_languages"]:
+                profile["candidate_languages"] = extract_languages_from_text(match[0])
     # Indexed skills are a partial vocabulary, not proof that a CV lacks a skill.
     # Supplement only explicit query terms; the full scorecard still verifies fit.
     if text and required_skills:
@@ -410,7 +434,8 @@ def profile_from_row(row: dict[str, Any], required_skills: Optional[list[str]] =
         ]
         if extra:
             profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + extra)
-    return profile
+    # Older partial indexes can lack Arabic fields. Recover them in memory only.
+    return _with_declared_fields(profile, text)
 
 
 def profile_to_analysis(profile: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,122 @@
+"""Cross-language strict criteria and isolated pgvector retrieval. No paid providers."""
+import pytest
+
+from search_criteria import parse_search_criteria, evaluate_criteria, _location_match
+from services import gulf_search
+from vps_local.profile_extractor import profile_from_text, profile_from_row, evaluate_profile
+from vps_local import discovery_shim as index
+from test_durable_search import queue_db  # noqa: F401
+from test_folder_tag_e2e import flow, FOLDER, FOLDERS, BUCKET  # noqa: F401
+
+AR = "محاسب في الرياض بخبرة من ٣ إلى ٥ سنوات، يجيد العربية والإنجليزية. المهارات المطلوبة: إكسل وضريبة القيمة المضافة"
+EN = "Accountant in Riyadh with 3-5 years. Languages: Arabic and English. Required skills: Excel and VAT"
+CV = """محاسب
+الموقع الحالي: الرياض
+إجمالي الخبرة: ٤ سنوات
+اللغات: العربية والإنجليزية
+المهارات: إكسل وضريبة القيمة المضافة"""
+EN_CV = """Accountant
+Current location: Riyadh
+Experience: 4 years
+Languages: English, Arabic
+Skills: Excel, VAT"""
+
+
+@pytest.mark.parametrize("english,arabic", [
+    (EN, AR),
+    ("Engineer in Dubai with 5 years. Required skills: Python and SQL",
+     "مهندس في دبي بخبرة خمس سنوات. المهارات المطلوبة: بايثون و SQL"),
+    ("Developer in Abu Dhabi with 2-4 years", "مطور في أبوظبي خبرة بين ٢ و٤ سنوات"),
+    ("Sales manager in Doha with more than 4 years", "مدير مبيعات في الدوحة بخبرة أكثر من ۴ سنوات"),
+    ("Developer in Jeddah with less than 3 years", "مطور في جدة خبرة أقل من ٣ سنوات"),
+    ("Developer in Riyadh or Jeddah with 5 years", "مطور في الرياض أو جدة بخبرة ٥ سنوات"),
+    ("Project manager in Manama with up to 4 years", "مدير مشروع في المنامة بخبرة حتى ٤ سنوات"),
+    ("Engineer in Dubai with up to 3 years", "مهندس في دبي بخبرة لا تزيد عن ٣ سنوات"),
+    ("Engineer in Riyadh with 3-5 years", "مهندس في الرياض خبرة لا تقل عن ٣ سنوات ولا تزيد عن ٥ سنوات"),
+    ("Engineer in Riyadh with 3-5 years", "مهندس في الرياض خبرة ٣ سنوات إلى ٥ سنوات"),
+    ("Developer in Riyadh with 3 years. Languages: Arabic and English",
+     "مطور يتحدث العربية والإنجليزية ولديه خبرة ٣ سنوات في الرياض"),
+    ("Accountant in UAE. Required skills: VAT", "محاسب في الإمارات خبرة في ضريبة القيمة المضافة"),
+    ("Developer in Muscat. Required skills: Python and (SQL or Excel)",
+     "مطور في مسقط، المهارات المطلوبة: بايثون و (SQL أو إكسل)"),
+    ("Developer in Sharjah. Languages: English or Arabic", "مطور في الشارقة يجيد الإنجليزية أو العربية"),
+])
+def test_query_parity(english, arabic):
+    assert gulf_search.retrieval_text(english) == english
+    assert parse_search_criteria(english).to_dict() == parse_search_criteria(arabic).to_dict()
+
+
+@pytest.mark.parametrize("place,city,country", [
+    ("أبو ظبي", "abu dhabi", "uae"), ("دُبَيّ", "dubai", "uae"), ("العين", "al ain", "uae"),
+    ("جده", "jeddah", "ksa"), ("الخُبر", "khobar", "ksa"), ("الدمام", "dammam", "ksa"),
+    ("مدينة الكويت", "kuwait city", "kuwait"), ("الدوحة", "doha", "qatar"),
+    ("مسقط", "muscat", "oman"), ("المنامة", "manama", "bahrain"),
+])
+def test_country_is_not_proof_of_city(place, city, country):
+    assert parse_search_criteria("محاسب في " + place).location == city
+    assert _location_match(country, city)
+    assert not _location_match(city, country)
+
+
+@pytest.mark.parametrize("text", [CV, EN_CV])
+def test_cross_language_profiles_and_legacy_recovery(text):
+    profile = profile_from_text(text)
+    for query in (AR, EN):
+        assert evaluate_profile(profile, parse_search_criteria(query))[1] == "exact"
+    legacy = {"text": CV, "candidate_skills": ["accounting"]}
+    recovered = profile_from_row(legacy)
+    assert evaluate_profile(recovered, parse_search_criteria(EN))[1] == "exact"
+    assert legacy == {"text": CV, "candidate_skills": ["accounting"]}
+
+
+def test_scorecard_and_partial_evidence():
+    card = {"hr_scorecard": {
+        "candidate_overview": {"location": "الرياض، السعودية", "experience_years": "٣ سنوات و٦ أشهر",
+                               "skills": ["إكسل وضريبة القيمة المضافة"]},
+        "detailed_analysis": {"languages": ["العربية والإنجليزية"]},
+    }}
+    criteria = parse_search_criteria(EN)
+    assert not evaluate_criteria(card, criteria)["misses"]
+    card["hr_scorecard"]["detailed_analysis"]["languages"] = ["العربية", "الإنجليزية غير مؤكدة"]
+    assert [miss["criterion"] for miss in evaluate_criteria(card, criteria)["misses"]] == ["language"]
+    assert evaluate_criteria(card, parse_search_criteria("خبرة أقل من ٣٫٥ سنوات"))["misses"]
+
+
+def test_not_inferred_from_script_preferences_or_age():
+    text = "العمر: ٣٠ سنة\nالموقع المفضل: الرياض\nمشروع في دبي\nمستعد للانتقال إلى جدة"
+    profile = profile_from_text(text)
+    assert not profile["candidate_languages"] and not profile["candidate_location"]
+    assert profile["candidate_years"] is None
+    assert not parse_search_criteria("مطور مستعد للانتقال إلى الرياض").location
+    assert not parse_search_criteria("مطور بخبرة في Python").location
+    assert not parse_search_criteria("مطور في عمان").location
+    assert parse_search_criteria("مطور في عُمان").location == "oman"
+    assert parse_search_criteria("المهارات المطلوبة: بايثون و SQL و Excel اختياري").required_skills == ["python", "sql"]
+    assert "accountant" in gulf_search.retrieval_text(AR)
+
+
+@pytest.mark.parametrize("basis", ["received", "uploaded"])
+def test_ten_exact_across_languages_with_higher_scoring_decoys(flow, basis):
+    # Deterministic vectors isolate strict matching and ordering from model variance.
+    with flow.db.get_cursor() as (cur, _):
+        def insert(name, text=CV, distance=0, company=1, folder=FOLDER, tag="Finance and accounting", date="2026-04-14"):
+            cur.execute("""INSERT INTO resume_embeddings
+                (filename, extracted_text, embedding, storage_bucket, company_id, folder, search_tags,
+                 source_received_at, source_uploaded_at, candidate_skills, profile_source)
+                VALUES (%s,%s,%s::vector,%s,%s,%s,ARRAY[%s],%s,%s,ARRAY['accounting'],'legacy')""",
+                (name, text, f"[1,{distance},0]", BUCKET, company, folder, tag, date, date))
+        for i in range(12):
+            insert(f"match-{i}", CV if i % 2 else EN_CV, (i + 1) / 10)
+        insert("wrong-workspace", company=2)
+        insert("wrong-folder", folder=FOLDER + "-old")
+        insert("wrong-tag", tag="Data and AI")
+        insert("wrong-date", date="2026-05-01")
+        insert("wrong-city", CV.replace("الرياض", "جدة"))
+        insert("too-senior", CV.replace("٤", "٨"))
+        insert("missing-skill", CV.replace("وضريبة القيمة المضافة", ""))
+        insert("missing-language", CV.replace("والإنجليزية", ""))
+    filters = dict(date_basis=basis, date_from="2026-04-01", date_to="2026-04-30", tags=["Finance and accounting"])
+    for query in (EN, AR):
+        rows = index._vector_search(query, 10, 'company_id: ANY("1")', FOLDERS, filters)
+        assert [row["filename"] for row in rows] == [f"match-{i}" for i in range(10)]
+        assert all(row["criteria_profile_status"] == "exact" for row in rows)

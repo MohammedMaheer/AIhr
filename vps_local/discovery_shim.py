@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 # We rely on the same vertexai_shim embedder so query and corpus use the same model.
 from . import vertexai_shim
+from services.gulf_search import retrieval_text
 from .profile_extractor import evaluate_profile, profile_from_row, profile_from_text
 from search_criteria import (
     _skill_pattern,
@@ -797,7 +798,7 @@ def _vector_search(query: str, page_size: int = 10,
         source_params, scope_params, scope_sql = scope_params, [], 'TRUE'
     if not query.strip():
         return []
-    qvec = _embed_query(query)
+    qvec = _embed_query(retrieval_text(query))
     criteria = parse_search_criteria(query if criteria_query is None else criteria_query)
     pool_size = _candidate_pool_size(page_size, not criteria.is_empty())
     pool = _get_pool()

@@ -95,6 +95,36 @@ def test_not_inferred_from_script_preferences_or_age():
     assert "accountant" in gulf_search.retrieval_text(AR)
 
 
+@pytest.mark.parametrize("en,ar", [
+    ("Accountant in UAE with 3 years of experience. Required skills: Excel and VAT.",
+     "محاسب في الإمارات بخبرة ٣ سنوات. المهارات المطلوبة: إكسل وضريبة القيمة المضافة."),
+    ("Network engineer in KSA with 2 years of experience. Required skills: CCNA and Cisco.",
+     "مهندس شبكات في السعودية بخبرة ٢ سنوات. المهارات المطلوبة: CCNA وسيسكو."),
+    ("IT infrastructure engineer in KSA with 2 years of experience. Required skills: Windows.",
+     "مهندس بنية تحتية لتقنية المعلومات في السعودية بخبرة سنتين. المهارات المطلوبة: ويندوز."),
+    ("Data analyst in Dubai with 2-4 years of experience. Required skills: SQL.",
+     "محلل بيانات في دبي بخبرة من ٢ إلى ٤ سنوات. المهارات المطلوبة: SQL."),
+])
+def test_bilingual_embedding_input_and_criteria(en, ar):
+    assert gulf_search.retrieval_text(ar).casefold() == en.casefold()
+    assert parse_search_criteria(en) == parse_search_criteria(ar)
+
+
+def test_distinct_contacts_refill_in_rank_order_without_merging_shared_details():
+    def row(i, email="candidate@example.invalid", phone="+971 50 123 4567", bucket="one", city="Dubai"):
+        return dict(id=i, score=1 - i / 20, storage_bucket=bucket,
+                    text=f"{email}\n{phone}\nCurrent location: {city}\nSkills: Python\nVersion: {i}")
+
+    pool = [row(0, city="Riyadh"), row(1), row(2, phone="00971-50-123-4567"),
+            row(3, phone="+966 50 123 4567"), row(4, email="another@example.invalid"),
+            row(5, bucket="two"), row(6, phone=""), row(7, phone=""),
+            row(8, email="hr@example.invalid"), row(9, email="hr@example.invalid"),
+            row(10, email="new@example.invalid"), row(11, email="last@example.invalid")]
+    ranked = index._rank_rows(pool, "Developer in Dubai. Required skills: Python.", 10)
+    assert [r["id"] for r in ranked] == [1, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert not any("contact_key" in r for r in ranked)
+
+
 @pytest.mark.parametrize("basis", ["received", "uploaded"])
 def test_ten_exact_across_languages_with_higher_scoring_decoys(flow, basis):
     # Deterministic vectors isolate strict matching and ordering from model variance.

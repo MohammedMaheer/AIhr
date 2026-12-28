@@ -41,6 +41,7 @@ _IN_PLACE = re.compile(r"\bفي\s+(?=(?:" + "|".join(_PLACES) + r")\b)", re.I)
 _skills = _vocabulary({
     "Python": "بايثون", "Java": "جافا", "JavaScript": "جافا سكريبت|جافاسكريبت|جافا سكربت",
     "React": "رياكت", "Excel": "إكسل|إكسيل", "SQL": "إس كيو إل",
+    "Windows": "ويندوز", "Cisco": "سيسكو", "Linux": "لينكس", "CCNA": "سي سي إن إيه",
     "data analysis": "تحليل البيانات", "machine learning": "تعلم الآلة|التعلم الآلي",
     "cybersecurity": "الأمن السيبراني", "network security": "أمن الشبكات",
     "project management": "إدارة المشاريع|إدارة المشروعات", "accounting": "المحاسبة",
@@ -61,6 +62,7 @@ _roles = _vocabulary({
     "project manager": "مدير مشروع|مدير مشاريع", "sales manager": "مدير مبيعات",
     "sales executive": "مندوب مبيعات", "civil engineer": "مهندس مدني",
     "cybersecurity engineer": "مهندس أمن سيبراني", "network engineer": "مهندس شبكات",
+    "IT infrastructure engineer": "مهندس بنية تحتية لتقنية المعلومات|مهندس البنية التحتية لتقنية المعلومات",
 })
 
 _UNCERTAIN = re.compile(r"\b(?:غير|لم|لا|ليس|بدون|مفترض|متوقع|مستنتج|يتعلم|ينوي)\b")
@@ -122,7 +124,15 @@ def search_text(text, *, retrieval=False):
 def retrieval_text(text):
     if not text or not _ARABIC.search(text):
         return text
-    return search_text(_roles(fold(text)), retrieval=True)
+    # Clause separators protect the parser but distort sentence embeddings.
+    # Use natural phrasing for retrieval only; never change the strict criteria.
+    value = search_text(_roles(fold(text)), retrieval=True)
+    value = re.sub(r" ?; in ", " in ", value)
+    value = re.sub(r"(?:مع\s+)?(?:;\s*experience\s*)+(?:من\s+)?"
+                   r"((?:(?:more than|less than|up to)\s+)?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)? years)\b",
+                   r"with \1 of experience", value)
+    value = re.sub(r"[,.;]? ?; (required skills|languages):", r". \1:", value)
+    return value.removeprefix(". ").strip()
 
 
 def location(value):

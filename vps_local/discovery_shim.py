@@ -388,6 +388,26 @@ def _row_tuple_to_dict(r) -> Dict[str, Any]:
     }
 
 
+_HEADER_EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w{2,}")
+_HEADER_PHONE = re.compile(r"(?<!\w)\+?\d(?:[ ().-]*\d){8,14}(?!\w)")
+_SHARED_ADDRESSES = {"admin", "careers", "contact", "hr", "info", "jobs", "recruitment", "support"}
+
+
+def _contact_key(row):
+    """Only collapse CV versions with two matching header contacts, never names alone."""
+    header = (row.get("text") or "")[:900].lower()
+    email = _HEADER_EMAIL.search(header)
+    if not email or email[0].split("@")[0] in _SHARED_ADDRESSES:
+        return None
+    phone = _HEADER_PHONE.search(_HEADER_EMAIL.sub(" ", header))
+    if not phone:
+        return None
+    digits = re.sub(r"\D", "", phone[0]).removeprefix("00")
+    if len(set(digits)) < 4:
+        return None
+    return row.get("storage_bucket"), email[0], digits
+
+
 def _rank_rows(rows: list[Dict[str, Any]], query: str, page_size: int,
                criteria_query=None, *, criteria=None) -> list[Dict[str, Any]]:
     if criteria is None:
@@ -434,9 +454,19 @@ def _rank_rows(rows: list[Dict[str, Any]], query: str, page_size: int,
     )
     exact = [r for r in ranked if r.get("criteria_profile_status") == "exact"]
     unknown = [r for r in ranked if r.get("criteria_profile_status") == "unknown"]
-    if len(exact) >= page_size:
-        return exact[:page_size]
-    return (exact + unknown)[:page_size]
+    # Filter before deduplication so an out-of-scope or ineligible version can
+    # never displace a qualifying one. Keep the best ranked version in this pool.
+    distinct, seen = [], set()
+    for row in exact + unknown:
+        key = _contact_key(row)
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        distinct.append(row)
+        if len(distinct) >= page_size:
+            break
+    return distinct
 
 
 def _hybrid_score(vector_score, lexical_score, profile_bonus=0.0):
@@ -799,6 +829,8 @@ def _vector_search(query: str, page_size: int = 10,
     if not query.strip():
         return []
     qvec = _embed_query(retrieval_text(query))
+    if isinstance(email_context_query, str) and email_context_query:
+        email_context_query = retrieval_text(email_context_query)
     criteria = parse_search_criteria(query if criteria_query is None else criteria_query)
     pool_size = _candidate_pool_size(page_size, not criteria.is_empty())
     pool = _get_pool()

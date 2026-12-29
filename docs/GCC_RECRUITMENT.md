@@ -29,7 +29,9 @@ Recognized bilingual briefs share one scoring input only when the full brief and
 
 ## Candidate booking pilot
 
-Disabled by default. In a test environment, apply `deploy/vps/migrations/20261229_booking_pilot.sql` and set `SMARTHR_BOOKING_PILOT=1`. Use a tenant or super admin with delegated Microsoft calendar access. Shortlist a fictional applicant, choose **Self-booking**, confirm the role time zone and copy the private link. Only send it to the approved test inbox. The token is a bearer secret: never include the URL in support tickets or analytics.
+Opt in per deployment: apply `deploy/vps/migrations/20261229_booking_pilot.sql` and set `SMARTHR_BOOKING_PILOT=1`. A tenant or super admin with delegated Outlook mail and calendar access can open **Job Applications**, shortlist an applicant, choose **Self-booking**, confirm the role time zone and copy the private link. Share it only with the applicant. Creating a link does not send an invitation. Never include the URL or verification code in support tickets or analytics.
+
+Before showing times, the applicant requests a six-digit code sent only to the email on the application. Each code lasts 10 minutes, with five attempts, one send per minute and at most five sends per link. A new code replaces the previous one. Changing the application version or removing the shortlist status invalidates access. If verification expires, request a fresh code and reselect the time.
 
 Links last 48 hours. Replacing an unused link invalidates it. The organizer's default Outlook calendar and scheduled SmartHR interviews are checked again on submission. Slots run tomorrow through seven days out, with at least 12 hours of notice. Starts are hourly from 09:00 through 16:00, 30 minutes per interview, with a 15-minute buffer. Dubai excludes Saturday/Sunday and Riyadh excludes Friday/Saturday. No app-only mailbox fallback.
 

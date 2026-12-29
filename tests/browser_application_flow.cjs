@@ -3,7 +3,7 @@ const {chromium}=require('playwright');
 const [base,cv]=process.argv.slice(2);
 assert(new URL(base).hostname==='127.0.0.1','This test must never target production.');
 (async()=>{const browser=await chromium.launch({headless:true,...(process.env.UI_BROWSER_CHANNEL?{channel:process.env.UI_BROWSER_CHANNEL}:{})});try{
- for(const width of [1440,390]){
+ for(const width of [1440,390,1280]){
   const page=await browser.newPage({viewport:{width,height:900},reducedMotion:'reduce'});
   const title='Fictional Browser Role '+width;
   await page.goto(base+'/#/jobApplications',{waitUntil:'networkidle'});
@@ -73,6 +73,7 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   await page.locator('[data-review-language]').click();
   assert.equal(await page.locator('.job-candidates-table').getAttribute('dir'),'rtl');
   assert.equal(await page.locator('.job-candidates-table th').first().textContent(),'المرشح');
+  assert.equal(await page.locator('td details').filter({hasText:'Self-booking'}).isVisible(),false);
   await page.locator('[data-application-status]').selectOption('shortlisted');
   await page.waitForFunction(()=>!document.querySelector('[data-application-status]').disabled);
   const reviewed=await(await page.request.get(base+'/api/job-application-pages/'+job.id+'/applications')).json();
@@ -84,14 +85,42 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   await panel.locator('select').selectOption('Asia/Riyadh');
   await panel.locator('button').click();
   await panel.locator('input').waitFor();
-  const url=await panel.locator('input').inputValue();
+  let url=await panel.locator('input').inputValue();
   assert(url.startsWith(base+'/interview-booking#'));
+  if(width===1440){
+    for(const status of ['reviewing','shortlisted']){
+      await page.locator('[data-application-status]').selectOption(status);
+      await page.waitForFunction(()=>!document.querySelector('[data-application-status]').disabled);
+      assert.equal(await panel.isVisible(),status==='shortlisted');
+      assert.equal(await panel.locator('input').inputValue(),'');
+    }
+    const old=await page.request.post(base+'/api/public/interview-booking',{data:{token:url.split('#')[1],action:'send_code'}});
+    assert.equal(old.status(),410);
+    await panel.locator('summary').click();
+    await panel.locator('button').click();
+    await panel.locator('input').waitFor();
+    const replacement=await panel.locator('input').inputValue();
+    assert.notEqual(replacement,url);
+    url=replacement;
+  }
   const booking=await browser.newPage({viewport:{width,height:900}});
   await booking.goto(url);
-  await booking.locator('form').waitFor();
+  assert.equal(await booking.locator('#slots').isVisible(),false);
+  assert(await booking.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await booking.locator('#send').click();
+  await booking.getByText(/expires in 10 minutes/).waitFor();
+  await booking.locator('#code').fill('999999');
+  await booking.locator('#verify [type=submit]').click();
+  await booking.getByText(/incorrect or expired/).waitFor();
+  assert.equal(await booking.locator('#slots').isVisible(),false);
+  if(width===390) await booking.locator('#language').click();
+  await booking.locator('#code').fill(width===390?'٠١٢٣٤٥':'012345');
+  await booking.locator('#verify [type=submit]').click();
+  await booking.locator('#slots').waitFor();
+  if(width===390) await booking.locator('#language').click();
   assert.match(await booking.locator('#status').textContent(),/Riyadh/);
   assert(await booking.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  if(width===390){
+  if(width!==1280){
     await booking.locator('select').selectOption({index:1});
     const selected=await booking.locator('select').inputValue();
     await booking.locator('#language').click();
@@ -99,10 +128,11 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
     assert.match(await booking.locator('#status').textContent(),/الرياض/);
     assert.equal(await booking.locator('select').inputValue(),selected);
     await booking.locator('#language').click();
-    await booking.locator('form button').click();
+    await booking.locator('#slots button').click();
     await booking.getByText(/Interview confirmed/).waitFor();
     await booking.goto(url);
     await booking.reload();
+    await booking.locator('#send').click();
     await booking.getByText(/expired or is no longer available/).waitFor();
     const result=await(await page.request.get(base+'/api/job-application-pages/'+job.id+'/applications')).json();
     assert.equal(result.applications[0].interview_status,'scheduled');

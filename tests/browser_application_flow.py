@@ -35,7 +35,13 @@ def test_browser_application_upload_review_and_interview(job_app_flow, monkeypat
     monkeypatch.setenv('SMARTHR_BOOKING_PILOT','1')
     monkeypatch.setattr(booking_pilot, '_account', lambda *args: ('fictional-calendar', 'fixture'))
     slot = (datetime.now(timezone.utc)+timedelta(days=3)).replace(hour=9,minute=0,second=0,microsecond=0)
-    monkeypatch.setattr(booking_pilot,'free_slots',lambda *_:[slot])
+    monkeypatch.setattr(booking_pilot,'free_slots',lambda *_:[slot,slot+timedelta(hours=1)])
+    monkeypatch.setattr(booking_pilot, '_new_code', lambda: '012345')
+    def deliver(token, actor, recipient, subject, body):
+        assert recipient in {f'browser-{width}@example.invalid' for width in (1440,390,1280)}
+        assert '012345' in body
+        return {'success': True}
+    monkeypatch.setattr(booking_pilot, '_send_via_graph', deliver)
     monkeypatch.setattr(booking_pilot.calendar_service, '_create_teams_meeting', lambda *args,**kw: {
         'success':True, 'event_id':'fixture-id', 'join_url':'https://example.invalid/fixture'})
     with flow.db.get_cursor() as (cursor, _):
@@ -88,14 +94,14 @@ def test_browser_application_upload_review_and_interview(job_app_flow, monkeypat
         print(result.stdout)
         with flow.db.get_cursor() as (cursor, _):
             cursor.execute('SELECT count(*) AS count FROM job_applications WHERE status=%s', ('shortlisted',))
-            assert cursor.fetchone()['count'] == 2
+            assert cursor.fetchone()['count'] == 3
             cursor.execute('SELECT extracted_text,embedding,search_tags FROM resume_embeddings')
             rows = cursor.fetchall()
-            assert len(rows) == 2
+            assert len(rows) == 3
             assert all('Fictional Browser Applicant' in row['extracted_text'] and row['embedding']
                        and 'UI design' in row['search_tags'] for row in rows)
             cursor.execute('SELECT count(*) AS count FROM scheduled_interviews WHERE job_application_id IS NOT NULL')
-            assert cursor.fetchone()['count'] == 2
+            assert cursor.fetchone()['count'] == 3
     finally:
         server.should_exit = True
         thread.join(timeout=10)

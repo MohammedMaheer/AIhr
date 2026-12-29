@@ -12317,7 +12317,8 @@ def booking_options(request: Request, payload: dict):
     if not _booking_enabled():
         raise HTTPException(404)
     from services.booking_pilot import availability
-    data = availability(get_db_manager(), payload.get("token"), payload.get("slot"))
+    data = availability(get_db_manager(), payload.get("token"), payload.get("slot"),
+                        code=payload.get("code"), send_code=payload.get("action") == "send_code")
     return JSONResponse(data, headers={"Cache-Control":"no-store"})
 
 

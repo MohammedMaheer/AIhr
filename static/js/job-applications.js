@@ -666,17 +666,19 @@
                     const row = applications.find(item => Number(item.id) === Number(select.dataset.applicationStatus));
                     if (!row || row.interview_status === 'scheduled') return;
                     const controls = document.createElement('details');
+                    controls.dataset.bookingControls = '';
                     controls.hidden = row.status !== 'shortlisted';
                     controls.innerHTML = '<summary>Self-booking</summary><label>Outlook · 30 min<select><option value="Asia/Dubai">Dubai</option><option value="Asia/Riyadh">Riyadh</option></select></label><button class="workspace-button" type="button">Create 48h link</button><input aria-label="Private link" readonly hidden>';
                     const zone = controls.querySelector('select');
                     if (/riyadh|saudi|ksa|jeddah|dammam|السعودية|الرياض|جدة|الدمام/i.test(page.location || '')) zone.value = 'Asia/Riyadh';
                     const generate = controls.querySelector('button'), link = controls.querySelector('input');
                     generate.onclick = async () => {
+                        const version = select.dataset.version;
                         generate.disabled = true;
                         zone.disabled = true;
                         try {
                             const data = await scopedRequest('/api/job-applications/' + Number(row.id) + '/booking-link?zone=' + encodeURIComponent(zone.value), {method:'POST'});
-                            if (!controls.isConnected) return;
+                            if (!controls.isConnected || version !== select.dataset.version) return;
                             link.value = new URL(data.path, location.origin).href;
                             link.hidden = false;
                             link.select();
@@ -685,6 +687,7 @@
                                 notify('Private booking link copied. Previous links are invalid.');
                             } catch (_) { notify('Copy the selected private link. Previous links are invalid.'); }
                         } catch (error) {
+                            if (!controls.isConnected || version !== select.dataset.version) return;
                             generate.disabled = false;
                             zone.disabled = false;
                             notify(error.message, 'error');
@@ -699,7 +702,15 @@
                     const data = await scopedRequest('/api/job-applications/' + Number(select.dataset.applicationStatus) + '/status',
                         {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({status:select.value,version:Number(select.dataset.version)})});
                     select.dataset.version = data.application.version;
-                    if (bookingPilot && select.nextElementSibling) select.nextElementSibling.hidden = select.value !== 'shortlisted';
+                    const controls = select.nextElementSibling;
+                    if (bookingPilot && controls?.matches('[data-booking-controls]')) {
+                        controls.hidden = select.value !== 'shortlisted';
+                        controls.open = false;
+                        const link = controls.querySelector('input');
+                        link.value = '';
+                        link.hidden = true;
+                        controls.querySelectorAll('button,select').forEach(field => field.disabled = false);
+                    }
                     [...select.options].forEach(option => option.defaultSelected = option.value === select.value);
                     notify(arabicReview ? 'تم تحديث حالة الطلب.' : 'Application status updated.');
                 } catch (error) { select.value = previous; notify(error.message, 'error'); }

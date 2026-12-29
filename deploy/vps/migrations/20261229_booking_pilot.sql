@@ -11,3 +11,9 @@ CREATE TABLE IF NOT EXISTS interview_booking_links (
     interview_id BIGINT,
     UNIQUE (account_id, slot)
 );
+
+ALTER TABLE interview_booking_links
+    ADD COLUMN IF NOT EXISTS code_digest TEXT,
+    ADD COLUMN IF NOT EXISTS code_sent_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS code_count INTEGER NOT NULL DEFAULT 0;

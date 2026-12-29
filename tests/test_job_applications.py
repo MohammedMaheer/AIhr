@@ -137,6 +137,9 @@ def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeyp
     monkeypatch.setenv('SMARTHR_BOOKING_PILOT', '1')
     assert flow.client.get('/interview-booking').status_code == 200
     monkeypatch.setattr(pilot, '_account', lambda *args: ('mailbox', 'token'))
+    mail = MagicMock(return_value={'success': True})
+    monkeypatch.setattr(pilot, '_send_via_graph', mail)
+    monkeypatch.setattr(pilot, '_new_code', lambda: '012345')
     meeting = MagicMock(return_value={'success': True, 'join_url':'https://example.invalid/test', 'event_id':'event'})
     monkeypatch.setattr(pilot.calendar_service, '_create_teams_meeting', meeting)
     slot = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=7,minute=0,second=0,microsecond=0)
@@ -155,19 +158,36 @@ def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeyp
         assert result.status_code == 200, result.text
         return result.json()['path'].split('#')[1]
     endpoint = '/api/public/interview-booking'
+    def send(key):
+        return flow.client.post(endpoint, json={'action':'send_code', 'token':key, 'email':'other@example.invalid'})
+    def verified(key):
+        return {'token':key, 'code':'012345'}
     old = link(0)
     keys = [link(i) for i in range(3)]
     assert flow.client.post(endpoint, json={'token': old}).status_code == 410
-    assert flow.client.post(endpoint, json={'token': keys[0]}).json()['slots'] == [slot.isoformat()]
+    assert flow.client.post(endpoint, json={'token':keys[0]}).status_code == 403
+    assert flow.client.post(endpoint, json={**verified(keys[0]), 'slot':slot.isoformat()}).status_code == 403
+    for key in keys:
+        assert send(key).json() == {'sent':True}
+        assert send(key).status_code == 429
+    assert {call.args[2] for call in mail.call_args_list} == {f'person{i}@example.invalid' for i in range(3)}
+    assert mail.call_count == 3 and '012345' in mail.call_args.args[-1]
+    for _ in range(5):
+        assert flow.client.post(endpoint, json={'token':keys[2],'code':'999999'}).status_code == 403
+    assert flow.client.post(endpoint, json=verified(keys[2])).status_code == 403
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE interview_booking_links SET attempts=0,code_sent_at=now()-interval '11 minutes' WHERE application_id=%s", (ids[2],))
+    assert flow.client.post(endpoint, json=verified(keys[2])).status_code == 403
+    assert flow.client.post(endpoint, json=verified(keys[0])).json()['slots'] == [slot.isoformat()]
     available.clear()
-    assert flow.client.post(endpoint, json={'token':keys[0], 'slot':slot.isoformat()}).status_code == 409
+    assert flow.client.post(endpoint, json={**verified(keys[0]), 'slot':slot.isoformat()}).status_code == 409
     available.append(slot)
     with flow.db.get_cursor() as (cur, _):
         cur.execute("UPDATE interview_booking_links SET expires_at=now() WHERE application_id=%s", (ids[2],))
     assert flow.client.post(endpoint, json={'token':keys[2]}).status_code == 410
     def reserve(key):
         try:
-            return pilot.availability(flow.db,key,slot.isoformat())['booked']
+            return pilot.availability(flow.db,key,slot.isoformat(),code='012345')['booked']
         except main.HTTPException as exc:
             assert exc.status_code in (409,410)
             return False
@@ -183,7 +203,7 @@ def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeyp
     next_slot = slot+timedelta(hours=1)
     available.append(next_slot)
     meeting.return_value = {'success':False, 'calendar_event_maybe_created':True}
-    payload = {'token':uncertain, 'slot':next_slot.isoformat()}
+    payload = {**verified(uncertain), 'slot':next_slot.isoformat()}
     assert flow.client.post(endpoint,json=payload).status_code==503
     assert flow.client.post(endpoint,json=payload).status_code==410
     assert meeting.call_count==2
@@ -194,7 +214,23 @@ def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeyp
         cur.execute("UPDATE scheduled_interviews SET status='cancelled' WHERE job_application_id=%s", (ids[winner],))
     assert flow.client.post(endpoint, json={'token':keys[winner]}).status_code == 410
     replacement = link(winner)
-    assert flow.client.post(endpoint,json={'token':replacement}).json()['slots'] == [slot.isoformat()]
+    assert flow.client.post(endpoint,json=verified(replacement)).status_code == 403
+    assert send(replacement).status_code == 200
+    assert flow.client.post(endpoint,json=verified(replacement)).json()['slots'] == [slot.isoformat()]
+    flow.actor['user']['company']['company_id'] = 2
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code in (403,409)
+    flow.actor['user']['company']['company_id'] = 1
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE users SET user_type='tenant_user' WHERE id=7")
+    assert flow.client.post(endpoint,json=verified(replacement)).status_code == 410
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 403
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE users SET user_type='tenant_admin' WHERE id=7")
+        cur.execute("UPDATE job_applications SET status='rejected' WHERE id=%s", (ids[winner],))
+    assert send(replacement).status_code == 410
+    assert flow.client.post(endpoint,json={**verified(replacement),'slot':slot.isoformat()}).status_code == 410
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    assert meeting.call_count == 2 and mail.call_count == 4
     assert flow.client.post(f"/api/job-applications/{ids[1-winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
     flow.actor['user']['user_type'] = 'tenant_user'
     assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 403

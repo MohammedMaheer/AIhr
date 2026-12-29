@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from psycopg2 import IntegrityError
 
 from services import calendar_service
+from services.email_service import _send_via_graph
 
 UTC = timezone.utc
 BUFFER = timedelta(minutes=15)
@@ -76,6 +77,9 @@ def free_slots(token, zone, now):
 def issue(db, application_id, company, owner, zone):
     if zone not in ("Asia/Dubai", "Asia/Riyadh"):
         raise HTTPException(422, "Choose Dubai or Riyadh time.")
+    user = db.get_hr_task_user(owner, company)
+    if not user or user["user_type"] not in ("tenant_admin", "super_admin"):
+        raise HTTPException(403, "An active workspace administrator is required.")
     account, _ = _account(db, owner)
     token = secrets.token_urlsafe(32)
     with db.get_cursor() as (cur, _):
@@ -83,13 +87,14 @@ def issue(db, application_id, company, owner, zone):
             (application_id,application_version,company_id,organizer_id,account_id,zone,token_digest,expires_at)
             SELECT a.id,a.version,a.company_id,%s,%s,%s,%s,now()+interval '48 hours'
             FROM job_applications a WHERE a.id=%s AND a.company_id=%s AND a.status='shortlisted'
+            AND EXISTS (SELECT 1 FROM tenant_companies c WHERE c.id=a.company_id AND c.is_active IS TRUE)
             AND NOT EXISTS (SELECT 1 FROM scheduled_interviews s
                 WHERE s.job_application_id=a.id AND s.status='scheduled')
             ON CONFLICT (application_id) DO UPDATE SET
                 application_version=EXCLUDED.application_version,
                 organizer_id=EXCLUDED.organizer_id,account_id=EXCLUDED.account_id,
                 zone=EXCLUDED.zone,token_digest=EXCLUDED.token_digest,expires_at=EXCLUDED.expires_at,
-                interview_id=NULL
+                interview_id=NULL,code_digest=NULL,code_sent_at=NULL,attempts=0,code_count=0
             WHERE interview_booking_links.slot IS NULL RETURNING application_id""",
             (owner, account, zone, _digest(token), application_id, company))
         if not cur.fetchone():
@@ -110,7 +115,55 @@ def _overlaps(slot, busy):
     return any(slot - BUFFER < end and slot + LENGTH + BUFFER > begin for begin, end in busy)
 
 
-def availability(db, token, selected=None):
+def _new_code():
+    return f"{secrets.randbelow(1000000):06d}"
+
+
+def _code_digest(token, code):
+    # The high-entropy link secret is not stored alongside the code digest.
+    return sha256(f"{token}:{code}".encode()).hexdigest()
+
+
+def _send_code(db, row, token):
+    code = _new_code()
+    with db.get_cursor() as (cur, _):
+        cur.execute("""UPDATE interview_booking_links SET code_digest=%s,code_sent_at=now(),
+                   attempts=0,code_count=code_count+1 WHERE token_digest=%s
+                   AND slot IS NULL AND interview_id IS NULL AND expires_at>now()
+                   AND code_count<5 AND (code_sent_at IS NULL OR code_sent_at<=now()-interval '1 minute')
+                   RETURNING application_id""", (_code_digest(token, code), row["token_digest"]))
+        if not cur.fetchone():
+            raise HTTPException(429, "Please wait before requesting another code.")
+    _, access = _account(db, row["organizer_id"], row["account_id"])
+    body = f"""<h2>Efforts Solutions</h2>
+        <p>Your interview booking code is valid for 10 minutes. Do not share this code.</p>
+        <p style="font-size:26px"><strong>{code}</strong></p>
+        <p lang="ar" dir="rtl">رمز حجز المقابلة صالح لمدة ١٠ دقائق. لا تشارك الرمز مع أحد.</p>"""
+    result = _send_via_graph(access, "me", row["normalized_email"], "Interview booking code | رمز حجز المقابلة", body)
+    if not result.get("success"):
+        raise HTTPException(503, "Unable to send a booking code.")
+    return {"sent": True}
+
+
+def _verify_code(db, digest, token, code):
+    invalid = HTTPException(403, "Invalid or expired verification code.")
+    if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+        raise invalid
+    proof = _code_digest(token, code)
+    with db.get_cursor() as (cur, _):
+        cur.execute("""UPDATE interview_booking_links
+            SET attempts=attempts+CASE WHEN code_digest=%s THEN 0 ELSE 1 END
+            WHERE token_digest=%s AND slot IS NULL AND interview_id IS NULL AND expires_at>now()
+            AND code_sent_at>now()-interval '10 minutes' AND attempts<5
+            RETURNING code_digest=%s AS accepted""", (proof, digest, proof))
+        result = cur.fetchone()
+    # Commit failed attempts even when denying access.
+    if not result or not result["accepted"]:
+        raise invalid
+    return proof
+
+
+def availability(db, token, selected=None, *, code=None, send_code=False):
     digest = _digest(token)
     with db.get_cursor() as (cur, _):
         cur.execute("""SELECT b.*, a.candidate_name,a.normalized_email,p.title
@@ -125,14 +178,20 @@ def availability(db, token, selected=None):
         row = cur.fetchone()
         if not row:
             raise HTTPException(410, "This link has expired or is no longer available.")
-        cur.execute("""SELECT slot FROM interview_booking_links WHERE account_id=%s AND slot>now()""",
-                    (row["account_id"],))
-        reserved = {r["slot"] for r in cur.fetchall()}
-        local_busy = _busy(cur, row["account_id"], row["organizer_id"])
     owner, company = row["organizer_id"], row["company_id"]
     user = db.get_hr_task_user(owner, company)
     if not user or user["user_type"] not in ("tenant_admin", "super_admin"):
         raise HTTPException(410, "This organizer is no longer available.")
+    if send_code:
+        if selected is not None:
+            raise HTTPException(422, "Request a code before booking.")
+        return _send_code(db, row, token)
+    proof = _verify_code(db, digest, token, code)
+    with db.get_cursor() as (cur, _):
+        cur.execute("""SELECT slot FROM interview_booking_links WHERE account_id=%s AND slot>now()""",
+                    (row["account_id"],))
+        reserved = {r["slot"] for r in cur.fetchall()}
+        local_busy = _busy(cur, row["account_id"], row["organizer_id"])
     account, access = _account(db, owner, row["account_id"])
     zone = row["zone"]
     # Never accept a client-supplied attendee, duration, organizer or arbitrary date.
@@ -154,12 +213,13 @@ def availability(db, token, selected=None):
                 raise HTTPException(409, "Choose another available time.")
             cur.execute("""UPDATE interview_booking_links b SET slot=%s
                 WHERE token_digest=%s AND expires_at>clock_timestamp() AND slot IS NULL AND interview_id IS NULL
+                AND code_digest=%s AND attempts<5 AND code_sent_at>clock_timestamp()-interval '10 minutes'
                 AND EXISTS (SELECT 1 FROM tenant_companies c WHERE c.id=b.company_id AND c.is_active IS TRUE)
                 AND EXISTS (SELECT 1 FROM job_applications a WHERE a.id=b.application_id
                     AND a.company_id=b.company_id AND a.status='shortlisted' AND a.version=b.application_version)
                 AND NOT EXISTS (SELECT 1 FROM scheduled_interviews s
                     WHERE s.job_application_id=b.application_id AND s.status='scheduled')
-                RETURNING application_id""", (slot, digest))
+                RETURNING application_id""", (slot, digest, proof))
             if not cur.fetchone():
                 raise HTTPException(409, "This interview is no longer available.")
     except IntegrityError:

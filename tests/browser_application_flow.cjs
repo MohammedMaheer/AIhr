@@ -93,7 +93,13 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   assert(await booking.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   if(width===390){
     await booking.locator('select').selectOption({index:1});
-    await booking.locator('button').click();
+    const selected=await booking.locator('select').inputValue();
+    await booking.locator('#language').click();
+    assert.equal(await booking.locator('html').getAttribute('dir'),'rtl');
+    assert.match(await booking.locator('#status').textContent(),/الرياض/);
+    assert.equal(await booking.locator('select').inputValue(),selected);
+    await booking.locator('#language').click();
+    await booking.locator('form button').click();
     await booking.getByText(/Interview confirmed/).waitFor();
     await booking.goto(url);
     await booking.reload();

@@ -88,12 +88,26 @@ def issue(db, application_id, company, owner, zone):
             ON CONFLICT (application_id) DO UPDATE SET
                 application_version=EXCLUDED.application_version,
                 organizer_id=EXCLUDED.organizer_id,account_id=EXCLUDED.account_id,
-                zone=EXCLUDED.zone,token_digest=EXCLUDED.token_digest,expires_at=EXCLUDED.expires_at
+                zone=EXCLUDED.zone,token_digest=EXCLUDED.token_digest,expires_at=EXCLUDED.expires_at,
+                interview_id=NULL
             WHERE interview_booking_links.slot IS NULL RETURNING application_id""",
             (owner, account, zone, _digest(token), application_id, company))
         if not cur.fetchone():
             raise HTTPException(409, "Only shortlisted applicants without a booking can receive a link.")
     return "/interview-booking#" + token
+
+
+def _busy(cur, account, owner):
+    cur.execute("""SELECT (interview_date+interview_time) AT TIME ZONE COALESCE(NULLIF(time_zone,''),'UTC') AS begins,
+        duration_minutes FROM scheduled_interviews WHERE status='scheduled'
+        AND (calendar_account_id=%s OR created_by::text=%s)
+        AND interview_date BETWEEN current_date-1 AND current_date+9""", (account, str(owner)))
+    return [(r["begins"], r["begins"]+timedelta(minutes=r["duration_minutes"] or 60))
+            for r in cur.fetchall() if r["begins"]]
+
+
+def _overlaps(slot, busy):
+    return any(slot - BUFFER < end and slot + LENGTH + BUFFER > begin for begin, end in busy)
 
 
 def availability(db, token, selected=None):
@@ -104,7 +118,7 @@ def availability(db, token, selected=None):
             JOIN job_applications a ON a.id=b.application_id AND a.company_id=b.company_id
             JOIN job_application_pages p ON p.id=a.page_id AND p.company_id=b.company_id
             JOIN tenant_companies c ON c.id=b.company_id
-            WHERE b.token_digest=%s AND b.expires_at>now() AND b.slot IS NULL
+            WHERE b.token_digest=%s AND b.expires_at>now() AND b.slot IS NULL AND b.interview_id IS NULL
             AND c.is_active IS TRUE AND a.status='shortlisted' AND a.version=b.application_version
             AND NOT EXISTS(SELECT 1 FROM scheduled_interviews s
                 WHERE s.job_application_id=a.id AND s.status='scheduled')""", (digest,))
@@ -114,13 +128,7 @@ def availability(db, token, selected=None):
         cur.execute("""SELECT slot FROM interview_booking_links WHERE account_id=%s AND slot>now()""",
                     (row["account_id"],))
         reserved = {r["slot"] for r in cur.fetchall()}
-        cur.execute("""SELECT (interview_date+interview_time) AT TIME ZONE COALESCE(NULLIF(time_zone,''),'UTC') AS begins,
-            duration_minutes FROM scheduled_interviews WHERE status='scheduled'
-            AND (calendar_account_id=%s OR created_by::text=%s)
-            AND interview_date BETWEEN current_date-1 AND current_date+9""",
-            (row["account_id"], str(row["organizer_id"])))
-        local_busy = [(r["begins"], r["begins"]+timedelta(minutes=r["duration_minutes"] or 60))
-                      for r in cur.fetchall() if r["begins"]]
+        local_busy = _busy(cur, row["account_id"], row["organizer_id"])
     owner, company = row["organizer_id"], row["company_id"]
     user = db.get_hr_task_user(owner, company)
     if not user or user["user_type"] not in ("tenant_admin", "super_admin"):
@@ -129,8 +137,7 @@ def availability(db, token, selected=None):
     zone = row["zone"]
     # Never accept a client-supplied attendee, duration, organizer or arbitrary date.
     choices = {s.isoformat(): s for s in free_slots(access, zone, datetime.now(UTC))
-               if s not in reserved and not any(s-BUFFER < end and s+LENGTH+BUFFER > start
-                                               for start, end in local_busy)}
+               if s not in reserved and not _overlaps(s, local_busy)}
     if selected is None:
         return {"zone": zone, "slots": list(choices)}
     if not isinstance(selected, str) or selected not in choices:
@@ -140,8 +147,14 @@ def availability(db, token, selected=None):
     # leaves a hold for manual reconciliation instead of risking a duplicate.
     try:
         with db.get_cursor() as (cur, _):
+            # Recheck after the Outlook round trip. Serialize the handoff
+            # from transient holds to the editable SmartHR schedule.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("booking:" + account,))
+            if _overlaps(slot, _busy(cur, account, owner)):
+                raise HTTPException(409, "Choose another available time.")
             cur.execute("""UPDATE interview_booking_links b SET slot=%s
-                WHERE token_digest=%s AND expires_at>now() AND slot IS NULL
+                WHERE token_digest=%s AND expires_at>clock_timestamp() AND slot IS NULL AND interview_id IS NULL
+                AND EXISTS (SELECT 1 FROM tenant_companies c WHERE c.id=b.company_id AND c.is_active IS TRUE)
                 AND EXISTS (SELECT 1 FROM job_applications a WHERE a.id=b.application_id
                     AND a.company_id=b.company_id AND a.status='shortlisted' AND a.version=b.application_version)
                 AND NOT EXISTS (SELECT 1 FROM scheduled_interviews s
@@ -152,12 +165,12 @@ def availability(db, token, selected=None):
     except IntegrityError:
         raise HTTPException(409, "Choose another available time.") from None
     local = slot.astimezone(ZoneInfo(zone))
-    event = calendar_service._create_teams_meeting(access, subject="Interview: " + row["title"],
-        start_iso=slot.isoformat(), duration_minutes=30, attendee_email=row["normalized_email"], organizer_user="me")
     pending = HTTPException(503, "Contact the recruiter to confirm your booking. Do not book again.")
-    if not event.get("success") or not event.get("event_id"):
-        raise pending
     try:
+        event = calendar_service._create_teams_meeting(access, subject="Interview: " + row["title"],
+            start_iso=slot.isoformat(), duration_minutes=30, attendee_email=row["normalized_email"], organizer_user="me")
+        if not event.get("success") or not event.get("event_id"):
+            raise pending
         interview = db.schedule_interview(dict(candidate_name=row["candidate_name"],
             candidate_email=row["normalized_email"], position=row["title"], job_application_id=row["application_id"],
             company_id=company, created_by=owner, interview_type="Video Interview", duration=30,
@@ -167,7 +180,11 @@ def availability(db, token, selected=None):
         if not interview:
             raise ValueError("Missing interview")
         with db.get_cursor() as (cur, _):
-            cur.execute("UPDATE interview_booking_links SET interview_id=%s WHERE token_digest=%s", (interview, digest))
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("booking:" + account,))
+            cur.execute("""UPDATE interview_booking_links SET interview_id=%s,slot=NULL,expires_at=now()
+                WHERE token_digest=%s AND slot=%s RETURNING application_id""", (interview, digest, slot))
+            if not cur.fetchone():
+                raise pending
     except Exception:
         raise pending from None
     return {"booked": True}

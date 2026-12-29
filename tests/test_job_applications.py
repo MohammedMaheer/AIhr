@@ -187,6 +187,17 @@ def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeyp
     assert flow.client.post(endpoint,json=payload).status_code==503
     assert flow.client.post(endpoint,json=payload).status_code==410
     assert meeting.call_count==2
+    # A completed booking follows calendar changes. Never release an unknown write.
+    winner = winners.index(True)
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE scheduled_interviews SET status='cancelled' WHERE job_application_id=%s", (ids[winner],))
+    assert flow.client.post(endpoint, json={'token':keys[winner]}).status_code == 410
+    replacement = link(winner)
+    assert flow.client.post(endpoint,json={'token':replacement}).json()['slots'] == [slot.isoformat()]
+    assert flow.client.post(f"/api/job-applications/{ids[1-winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    flow.actor['user']['user_type'] = 'tenant_user'
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 403
 
 
 def test_booking_availability_respects_local_weekend_and_buffer(monkeypatch):

@@ -11,16 +11,18 @@
     strong{color:#1d5283}select,button{display:block;width:100%;font:inherit;margin:12px 0;padding:12px;border-radius:8px}
     select{border:1px solid #aabaca;background:white;color:inherit}button{background:#2255cc;color:white;border:0;cursor:pointer}
     button:disabled{opacity:.55}[hidden]{display:none}p{overflow-wrap:anywhere}
+    header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    header button{width:auto;margin:0;background:none;color:#2255cc;font-size:15px}
   </style>
 </head>
 <body>
   <main>
-    <strong>Efforts Solutions</strong>
+    <header><strong>Efforts Solutions</strong><button id="language" lang="ar">العربية</button></header>
     <h1>Choose an interview time</h1>
-    <p>Microsoft Teams · 30 minutes</p>
+    <p id="duration">Microsoft Teams · 30 minutes</p>
     <p id="status" role="status">Checking availability…</p>
     <form hidden>
-      <label>Interview time<select required></select></label>
+      <label><span>Interview time</span><select required></select></label>
       <button>Confirm interview</button>
     </form>
   </main>
@@ -28,33 +30,83 @@
     const token = location.hash.slice(1);
     const form = document.querySelector('form'), select = form.querySelector('select');
     const statusLine = document.getElementById('status');
+    const language = document.getElementById('language');
+    const initial = new URLSearchParams(location.search).get('lang');
+    let arabic = initial === 'ar' || (initial !== 'en' && /^ar(-|$)/i.test(navigator.language));
+    const t = (en, ar) => arabic ? ar : en;
+    let state = 'loading', choices = [], zone, retry = false;
+    function render() {
+      document.documentElement.lang = t('en','ar');
+      document.documentElement.dir = t('ltr','rtl');
+      language.lang = t('ar','en');
+      language.textContent = t('العربية','English');
+      document.querySelector('h1').textContent = t('Choose an interview time','اختر موعد المقابلة');
+      document.getElementById('duration').textContent = t('Microsoft Teams · 30 minutes','مايكروسوفت تيمز · ٣٠ دقيقة');
+      form.querySelector('span').textContent = t('Interview time','موعد المقابلة');
+      form.querySelector('button').textContent = t('Confirm interview','تأكيد المقابلة');
+      form.hidden = state !== 'ready';
+      if (state === 'ready') {
+        const selected = select.value;
+        const city = zone === 'Asia/Dubai' ? t('Dubai','دبي') : t('Riyadh','الرياض');
+        const formatter = new Intl.DateTimeFormat(t('en-GB','ar-AE-u-ca-gregory'),{dateStyle:'medium',timeStyle:'short',timeZone:zone});
+        statusLine.textContent = (retry ? t('That time is no longer available. ', 'لم يعد هذا الموعد متاحاً. ') : '') +
+          t('All times in ' + city + ' time.', 'جميع المواعيد بتوقيت ' + city + '.');
+        select.replaceChildren(new Option(t('Select a time','اختر موعداً'), ''));
+        choices.forEach(slot => select.add(new Option(formatter.format(new Date(slot)), slot)));
+        if (choices.includes(selected)) select.value = selected;
+        return;
+      }
+      statusLine.textContent = {
+        loading:t('Checking availability…','جارٍ التحقق من المواعيد…'),
+        empty:t('No times are available. Please contact your recruiter.','لا توجد مواعيد متاحة. يرجى التواصل مع مسؤول التوظيف.'),
+        expired:t('This link has expired or is no longer available.','انتهت صلاحية الرابط أو لم يعد متاحاً.'),
+        sending:t('Confirming your interview…','جارٍ تأكيد المقابلة…'),
+        booked:t('Interview confirmed. Check your inbox for the Teams invitation.','تم تأكيد المقابلة. تحقق من بريدك الإلكتروني للاطلاع على دعوة تيمز.'),
+        unavailable:t('Unable to check availability. Please contact your recruiter.','تعذر التحقق من المواعيد. يرجى التواصل مع مسؤول التوظيف.'),
+        pending:t('Contact your recruiter to confirm. Do not book again.','تواصل مع مسؤول التوظيف للتأكد من الموعد. يرجى عدم الحجز مرة أخرى.')
+      }[state];
+    }
+    language.onclick = () => { arabic = !arabic; render(); };
     async function request(slot) {
       const response = await fetch('/api/public/interview-booking', {
         method:'POST', credentials:'omit', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({token, slot})
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Contact the recruiter for assistance.');
+      if (!response.ok) throw Object.assign(new Error(), {status:response.status});
       return data;
     }
-    request().then(({slots,zone}) => {
-      const formatter = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:zone});
-      statusLine.textContent = slots.length ? 'All times in ' + zone.split('/')[1] + ' time.' : 'No times are available. Please contact your recruiter.';
-      select.add(new Option('Select a time', ''));
-      slots.forEach(slot => select.add(new Option(formatter.format(new Date(slot)), slot)));
-      form.hidden = !slots.length;
-    }).catch(error => { statusLine.textContent = error.message; });
+    async function refresh() {
+      state = 'loading'; render();
+      try {
+        const data = await request();
+        choices = data.slots;
+        zone = data.zone;
+        state = choices.length ? 'ready' : 'empty';
+      } catch (error) {
+        state = [404,410].includes(error.status) ? 'expired' : 'unavailable';
+      }
+      render();
+    }
+    refresh();
     form.onsubmit = async event => {
       event.preventDefault();
       if (form.hidden) return;
-      form.hidden = true;
-      statusLine.textContent = 'Confirming your interview…';
+      state = 'sending'; render();
       try {
         const data = await request(select.value);
         if (!data.booked) throw new Error('Please contact your recruiter to confirm.');
-        statusLine.textContent = 'Interview confirmed. Check your inbox for the Teams invitation.';
-        history.replaceState(null,'',location.pathname);
-      } catch (error) { statusLine.textContent = error.message + ' Contact your recruiter if you need help.'; }
+        state = 'booked';
+        try { history.replaceState(null,'',location.pathname); } catch (_) {}
+      } catch (error) {
+        if (error.status === 409) {
+          retry = true;
+          select.value = '';
+          return refresh();
+        }
+        state = error.status === 410 ? 'expired' : 'pending';
+      }
+      render();
     };
   </script>
 </body>

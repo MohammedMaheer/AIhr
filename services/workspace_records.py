@@ -90,10 +90,23 @@ def interview_version(row):
     return sha256(json.dumps(dict(row),sort_keys=True,default=str).encode()).hexdigest()
 
 
+def _interview_scope(user_id, company_id):
+    if company_id is not None:
+        return 'created_by=%s AND company_id=%s', [str(user_id), company_id]
+    # Super admins sign in without a company. Application bookings retain
+    # their workspace, even when their organizer has no default workspace.
+    return '''created_by=%s AND (company_id IS NULL OR (
+        job_application_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM users u WHERE u.id=%s AND u.is_active AND u.user_type='super_admin'
+        ) AND EXISTS (
+            SELECT 1 FROM tenant_companies c WHERE c.id=scheduled_interviews.company_id AND c.is_active
+        )))''', [str(user_id), user_id]
+
+
 def owned_interview(cursor, interview_id, user_id, company_id, *, lock=False):
-    cursor.execute('''SELECT * FROM scheduled_interviews WHERE id=%s AND created_by=%s
-        AND company_id IS NOT DISTINCT FROM %s''' + (' FOR UPDATE' if lock else ''),
-        (interview_id,str(user_id),company_id))
+    where, params = _interview_scope(user_id, company_id)
+    cursor.execute('SELECT * FROM scheduled_interviews WHERE id=%s AND '+where+
+                   (' FOR UPDATE' if lock else ''), [interview_id, *params])
     row=cursor.fetchone()
     if not row:raise HTTPException(404,'Scheduled interview not found')
     return dict(row)
@@ -113,8 +126,7 @@ def get_interview(db, interview_id, user_id, company_id):
 def list_interviews(db,user_id,company_id,page=1,page_size=25,status='all'):
     if page<1 or not 1<=page_size<=100 or status not in {'all','scheduled','cancelled'}:
         raise HTTPException(422,'Invalid schedule filters')
-    where='created_by=%s AND company_id IS NOT DISTINCT FROM %s'
-    params=[str(user_id),company_id]
+    where,params=_interview_scope(user_id,company_id)
     if status!='all':where+=' AND status=%s';params.append(status)
     with db.get_cursor() as (cursor,_):
         cursor.execute('SELECT count(*) AS count FROM scheduled_interviews WHERE '+where,params)

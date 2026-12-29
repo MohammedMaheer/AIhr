@@ -100,6 +100,36 @@ def linked(db,record_id):
         cur.execute("UPDATE scheduled_interviews SET meeting_provider='teams',meeting_event_id='synthetic-event',calendar_account_id='stable-account' WHERE id=%s",(record_id,))
 
 
+def test_super_admin_can_manage_only_own_active_workspace_application_bookings(records,monkeypatch):
+    client,db,record_id,actor=records
+    linked(db,record_id)
+    actor.update(user_type='super_admin',company=None)
+    with db.get_cursor() as (cur,_):
+        cur.execute("""ALTER TABLE tenant_companies ADD COLUMN is_active BOOLEAN DEFAULT TRUE;
+            UPDATE tenant_companies SET is_active=FALSE WHERE id=2;
+            UPDATE scheduled_interviews SET job_application_id=101;
+            INSERT INTO scheduled_interviews(created_by,company_id,job_application_id,status)
+            VALUES ('8',1,102,'scheduled'),('7',2,103,'scheduled'),('7',1,NULL,'scheduled')""")
+    # An unscoped session alone must never grant access to workspace bookings.
+    assert client.get(f'/api/interviews/{record_id}').status_code==404
+    with db.get_cursor() as (cur,_):
+        cur.execute("UPDATE users SET user_type='super_admin' WHERE id=7")
+    listing=client.get('/api/interviews').json()
+    assert listing['total']==1 and listing['interviews'][0]['id']==record_id
+    row=read(client,record_id)
+    assert row['company_id']==1
+    assert client.post(f'/api/interviews/{record_id}/reconcile').json()['pending_change'] is False
+    call=MagicMock(return_value={'success':True})
+    monkeypatch.setattr(calendar_changes,'change_event',call)
+    result=client.request('DELETE',f'/api/interviews/{record_id}',
+        json={'version':row['version'],'confirm_calendar_change':True})
+    assert result.status_code==200 and read(client,record_id)['status']=='cancelled'
+    call.assert_called_once()
+    with db.get_cursor() as (cur,_):
+        cur.execute("SELECT company_id FROM audit_logs WHERE action='CANCEL_INTERVIEW'")
+        assert cur.fetchone()['company_id']==1
+
+
 def test_calendar_cancellation_is_confirmed_once_and_retains_history(records,monkeypatch):
     client,db,record_id,_actor=records;linked(db,record_id)
     call=MagicMock(return_value={'success':True});monkeypatch.setattr(calendar_changes,'change_event',call)

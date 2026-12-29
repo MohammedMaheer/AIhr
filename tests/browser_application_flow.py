@@ -30,7 +30,16 @@ REAL_QUOTA_CHECK = main._check_resume_upload_limit
 
 def test_browser_application_upload_review_and_interview(job_app_flow, monkeypatch, tmp_path):
     flow = job_app_flow
+    from services import booking_pilot
+    from datetime import datetime, timedelta, timezone
+    monkeypatch.setenv('SMARTHR_BOOKING_PILOT','1')
+    monkeypatch.setattr(booking_pilot, '_account', lambda *args: ('fictional-calendar', 'fixture'))
+    slot = (datetime.now(timezone.utc)+timedelta(days=3)).replace(hour=9,minute=0,second=0,microsecond=0)
+    monkeypatch.setattr(booking_pilot,'free_slots',lambda *_:[slot])
+    monkeypatch.setattr(booking_pilot.calendar_service, '_create_teams_meeting', lambda *args,**kw: {
+        'success':True, 'event_id':'fixture-id', 'join_url':'https://example.invalid/fixture'})
     with flow.db.get_cursor() as (cursor, _):
+        cursor.execute((Path(__file__).resolve().parents[1]/'deploy/vps/migrations/20261229_booking_pilot.sql').read_text())
         cursor.execute('''ALTER TABLE tenant_companies ADD COLUMN subscription_plan TEXT DEFAULT 'basic',
             ADD COLUMN max_users INTEGER DEFAULT 10, ADD COLUMN max_resumes INTEGER DEFAULT 1000;
             ALTER TABLE resume_embeddings ADD COLUMN file_size INTEGER, ADD COLUMN content_type TEXT,

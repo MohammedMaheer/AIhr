@@ -557,7 +557,7 @@
             try {
                 const data = await scopedRequest('/api/job-application-pages/' + Number(page.id) + '/applications?limit=50&offset=' + pageOffset);
                 if (!alive(id) || selectedPage !== page) return;
-                renderApplications(page, data.applications, data.total, pageOffset);
+                renderApplications(page, data.applications, data.total, pageOffset, data.booking_pilot);
             } catch (error) {
                 if (alive(id)) {
                     content.innerHTML = '<div class="workspace-empty is-error" role="alert"><h3>Applications unavailable</h3><p>' + esc(error.message) + '</p><button type="button" data-retry class="workspace-button">Try again</button> <button type="button" data-back class="workspace-button">Back to job pages</button></div>';
@@ -567,7 +567,7 @@
             } finally { if (alive(id)) content.setAttribute('aria-busy','false'); }
         }
 
-        function renderApplications(page, applications, total, offset) {
+        function renderApplications(page, applications, total, offset, bookingPilot) {
             selectedOffset = offset;
             content.innerHTML = '<div class="job-applications-heading"><button type="button" data-back class="workspace-button"><i class="fas fa-arrow-left" aria-hidden="true"></i>Job pages</button><div><h3>' + esc(page.title) + '</h3><p class="workspace-muted">' + Number(total).toLocaleString() + ' applications</p></div><a class="workspace-button" href="' + esc(pageAddress('/api/job-application-pages/' + Number(page.id) + '/applications.csv')) + '"><i class="fas fa-download" aria-hidden="true"></i>Export CSV</a></div>' +
                 (applications.length ? '<table class="workspace-table job-candidates-table"><thead><tr><th scope="col">Candidate</th><th scope="col">Experience</th><th scope="col">CV</th><th scope="col">Interview</th><th scope="col">Status</th><th scope="col">Received</th><th scope="col">Actions</th></tr></thead><tbody>' + applications.map(row => {
@@ -661,12 +661,45 @@
                     {position:page.title,jobApplicationId:String(row.id),jobApplicationPageId:String(page.id),
                         companyId:String(selectedCompanyId || window.currentUser?.company?.company_id || window.currentUser?.company?.id || '')});
             }));
+            if (bookingPilot) {
+                content.querySelectorAll('[data-application-status]').forEach(select => {
+                    const row = applications.find(item => Number(item.id) === Number(select.dataset.applicationStatus));
+                    if (!row || row.interview_status === 'scheduled') return;
+                    const controls = document.createElement('details');
+                    controls.hidden = row.status !== 'shortlisted';
+                    controls.innerHTML = '<summary>Self-booking</summary><label>Outlook · 30 min<select><option value="Asia/Dubai">Dubai</option><option value="Asia/Riyadh">Riyadh</option></select></label><button class="workspace-button" type="button">Create 48h link</button><input aria-label="Private link" readonly hidden>';
+                    const zone = controls.querySelector('select');
+                    if (/riyadh|saudi|ksa|jeddah|dammam|السعودية|الرياض|جدة|الدمام/i.test(page.location || '')) zone.value = 'Asia/Riyadh';
+                    const generate = controls.querySelector('button'), link = controls.querySelector('input');
+                    generate.onclick = async () => {
+                        generate.disabled = true;
+                        zone.disabled = true;
+                        try {
+                            const data = await scopedRequest('/api/job-applications/' + Number(row.id) + '/booking-link?zone=' + encodeURIComponent(zone.value), {method:'POST'});
+                            if (!controls.isConnected) return;
+                            link.value = new URL(data.path, location.origin).href;
+                            link.hidden = false;
+                            link.select();
+                            try {
+                                await navigator.clipboard.writeText(link.value);
+                                notify('Private booking link copied. Previous links are invalid.');
+                            } catch (_) { notify('Copy the selected private link. Previous links are invalid.'); }
+                        } catch (error) {
+                            generate.disabled = false;
+                            zone.disabled = false;
+                            notify(error.message, 'error');
+                        }
+                    };
+                    select.after(controls);
+                });
+            }
             content.querySelectorAll('[data-application-status]').forEach(select => select.addEventListener('change', async () => {
                 const previous = select.querySelector('option[selected]')?.value || 'received'; select.disabled = true;
                 try {
                     const data = await scopedRequest('/api/job-applications/' + Number(select.dataset.applicationStatus) + '/status',
                         {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({status:select.value,version:Number(select.dataset.version)})});
                     select.dataset.version = data.application.version;
+                    if (bookingPilot && select.nextElementSibling) select.nextElementSibling.hidden = select.value !== 'shortlisted';
                     [...select.options].forEach(option => option.defaultSelected = option.value === select.value);
                     notify(arabicReview ? 'تم تحديث حالة الطلب.' : 'Application status updated.');
                 } catch (error) { select.value = previous; notify(error.message, 'error'); }

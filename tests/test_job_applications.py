@@ -125,6 +125,92 @@ def submit_link(flow, url, **changes):
     return flow.client.post(url, data=data)
 
 
+def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from services import booking_pilot as pilot
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    flow = job_app_flow
+    assert flow.client.get('/interview-booking').status_code == 404
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute((Path(__file__).resolve().parents[1] / 'deploy/vps/migrations/20261229_booking_pilot.sql').read_text())
+    monkeypatch.setenv('SMARTHR_BOOKING_PILOT', '1')
+    assert flow.client.get('/interview-booking').status_code == 200
+    monkeypatch.setattr(pilot, '_account', lambda *args: ('mailbox', 'token'))
+    meeting = MagicMock(return_value={'success': True, 'join_url':'https://example.invalid/test', 'event_id':'event'})
+    monkeypatch.setattr(pilot.calendar_service, '_create_teams_meeting', meeting)
+    slot = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=7,minute=0,second=0,microsecond=0)
+    available = [slot]
+    monkeypatch.setattr(pilot, 'free_slots', lambda *args: available)
+    page = publish(flow)
+    for i in range(3):
+        assert submit_link(flow, "/api/public/application-pages/"+page["public_url"].split("/")[-1]+"/applications",
+                           email=f"person{i}@example.invalid").status_code == 200
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE job_applications SET status='shortlisted' RETURNING id")
+        ids = [row['id'] for row in cur.fetchall()]
+    assert len(ids) == 3
+    def link(idx):
+        result = flow.client.post(f"/api/job-applications/{ids[idx]}/booking-link?zone=Asia%2FRiyadh")
+        assert result.status_code == 200, result.text
+        return result.json()['path'].split('#')[1]
+    endpoint = '/api/public/interview-booking'
+    old = link(0)
+    keys = [link(i) for i in range(3)]
+    assert flow.client.post(endpoint, json={'token': old}).status_code == 410
+    assert flow.client.post(endpoint, json={'token': keys[0]}).json()['slots'] == [slot.isoformat()]
+    available.clear()
+    assert flow.client.post(endpoint, json={'token':keys[0], 'slot':slot.isoformat()}).status_code == 409
+    available.append(slot)
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE interview_booking_links SET expires_at=now() WHERE application_id=%s", (ids[2],))
+    assert flow.client.post(endpoint, json={'token':keys[2]}).status_code == 410
+    def reserve(key):
+        try:
+            return pilot.availability(flow.db,key,slot.isoformat())['booked']
+        except main.HTTPException as exc:
+            assert exc.status_code in (409,410)
+            return False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = list(pool.map(reserve, keys[:2]))
+    assert sum(winners) == 1
+    assert not reserve(keys[winners.index(True)])
+    meeting.assert_called_once()
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute('SELECT job_application_id, time_zone FROM scheduled_interviews')
+        assert [tuple(row.values()) for row in cur.fetchall()] == [(ids[winners.index(True)], 'Asia/Riyadh')]
+    uncertain = keys[winners.index(False)]
+    next_slot = slot+timedelta(hours=1)
+    available.append(next_slot)
+    meeting.return_value = {'success':False, 'calendar_event_maybe_created':True}
+    payload = {'token':uncertain, 'slot':next_slot.isoformat()}
+    assert flow.client.post(endpoint,json=payload).status_code==503
+    assert flow.client.post(endpoint,json=payload).status_code==410
+    assert meeting.call_count==2
+
+
+def test_booking_availability_respects_local_weekend_and_buffer(monkeypatch):
+    from datetime import datetime, timezone
+    from services import booking_pilot as pilot
+    from unittest.mock import MagicMock
+    response = MagicMock()
+    response.json.return_value = {'value': [{
+        'start':{'dateTime':'2026-12-27T06:40:00', 'timeZone':'UTC'},
+        'end':{'dateTime':'2026-12-27T07:00:00', 'timeZone':'UTC'}}]}
+    monkeypatch.setattr(pilot.requests,'get',lambda *a,**k:response)
+    now = datetime(2026,12,26,10,tzinfo=timezone.utc)
+    ksa = pilot.free_slots('fake','Asia/Riyadh',now)
+    uae = pilot.free_slots('fake','Asia/Dubai',now)
+    assert len(ksa)==38 and ksa[0].hour==8
+    assert len(uae)==40 and uae[0].hour==5
+    assert all(s.weekday() not in (4,5) for s in ksa)
+    assert all(s.weekday() not in (5,6) for s in uae)
+    response.json.return_value['@odata.nextLink']='more'
+    with pytest.raises(main.HTTPException) as error:
+        pilot.free_slots('fake','Asia/Dubai',now)
+    assert error.value.status_code==503
+
+
 def test_application_edit_rejects_a_stale_form_and_preserves_recorded_questions(job_app_flow):
     flow = job_app_flow
     page = publish(flow)

@@ -12281,7 +12281,44 @@ async def list_job_applications(page_id: int, request: Request, limit: int = 100
         rows = [dict(row) for row in cursor.fetchall()]
     for row in rows:
         row['created_at'] = row['created_at'].isoformat()
-    return {'success': True, 'applications': rows, 'total': total, 'limit': limit, 'offset': offset}
+    return {'success': True, 'applications': rows, 'total': total, 'limit': limit, 'offset': offset,
+            'booking_pilot': _booking_enabled() and user.get('user_type') in ('tenant_admin', 'super_admin')}
+
+
+def _booking_enabled():
+    return os.getenv("SMARTHR_BOOKING_PILOT") == "1"
+
+
+@app.post("/api/job-applications/{application_id}/booking-link")
+@limiter.limit("10/minute")
+def create_booking_link(application_id: int, request: Request, zone: str, company_id: Optional[int] = None,
+                        user: dict = Depends(require_auth)):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    if user.get("user_type") not in ("tenant_admin", "super_admin"):
+        raise HTTPException(403)
+    from services.booking_pilot import issue
+    company = _application_company_id(user, company_id)
+    path = issue(get_db_manager(), application_id, company, user["id"], zone)
+    return JSONResponse({"path": path}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/interview-booking", response_class=HTMLResponse)
+def booking_page(request: Request):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    return templates.TemplateResponse(request=request, name="interview_booking.html", context={},
+        headers={"Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
+
+
+@app.post("/api/public/interview-booking")
+@limiter.limit("12/minute")
+def booking_options(request: Request, payload: dict):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    from services.booking_pilot import availability
+    data = availability(get_db_manager(), payload.get("token"), payload.get("slot"))
+    return JSONResponse(data, headers={"Cache-Control":"no-store"})
 
 
 @app.patch('/api/job-applications/{application_id}/status')

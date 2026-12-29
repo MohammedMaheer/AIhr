@@ -79,6 +79,31 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   assert.equal(reviewed.applications[0].status,'shortlisted');assert.equal(reviewed.applications[0].vector_indexed,true);
   assert.equal(reviewed.applications[0].answers['1'],'بعد أسبوعين');
   assert.equal(reviewed.applications[0].phone,'+966 50 123');
+  const panel=page.locator('td details').filter({hasText:'Self-booking'});
+  await panel.locator('summary').click();
+  await panel.locator('select').selectOption('Asia/Riyadh');
+  await panel.locator('button').click();
+  await panel.locator('input').waitFor();
+  const url=await panel.locator('input').inputValue();
+  assert(url.startsWith(base+'/interview-booking#'));
+  const booking=await browser.newPage({viewport:{width,height:900}});
+  await booking.goto(url);
+  await booking.locator('form').waitFor();
+  assert.match(await booking.locator('#status').textContent(),/Riyadh/);
+  assert(await booking.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  if(width===390){
+    await booking.locator('select').selectOption({index:1});
+    await booking.locator('button').click();
+    await booking.getByText(/Interview confirmed/).waitFor();
+    await booking.goto(url);
+    await booking.reload();
+    await booking.getByText(/expired or is no longer available/).waitFor();
+    const result=await(await page.request.get(base+'/api/job-application-pages/'+job.id+'/applications')).json();
+    assert.equal(result.applications[0].interview_status,'scheduled');
+    await booking.close();await publicPage.close();await page.close();
+    continue;
+  }
+  await booking.close();
   await page.locator('[data-schedule-applicant]').click();
   const interview=page.locator('#interview-form');
   assert.equal(await interview.locator('#interview-position').inputValue(),title);

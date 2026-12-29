@@ -1,0 +1,173 @@
+"""Opt-in shortlisted applicant booking; one calendar, fixed hourly grid."""
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import secrets
+from zoneinfo import ZoneInfo
+
+import requests
+from fastapi import HTTPException
+from psycopg2 import IntegrityError
+
+from services import calendar_service
+
+UTC = timezone.utc
+BUFFER = timedelta(minutes=15)
+LENGTH = timedelta(minutes=30)
+
+
+def _digest(token):
+    if not isinstance(token, str) or len(token) != 43:
+        raise HTTPException(404, "Invalid interview link.")
+    return sha256(token.encode()).hexdigest()
+
+
+def _account(db, owner, expected=None):
+    def identity():
+        saved = db.get_oauth_token(owner, "microsoft") or {}
+        return (saved.get("extra") or {}).get("account_id")
+
+    account = identity()
+    if not account or (expected and account != expected):
+        raise HTTPException(409, "The organizer needs to reconnect the original Outlook account.")
+    token, actor = calendar_service._get_valid_token("microsoft", owner, db, delegated_actor=True)
+    if not token or actor != "me" or identity() != account:
+        raise HTTPException(409, "Outlook access is unavailable.")
+    return account, token
+
+
+def _utc(value):
+    if value["timeZone"] != "UTC":
+        raise ValueError("Unexpected calendar timezone")
+    return datetime.fromisoformat(value["dateTime"]).replace(tzinfo=UTC)
+
+
+def free_slots(token, zone, now):
+    tz = ZoneInfo(zone)
+    tomorrow = now.astimezone(tz).date() + timedelta(days=1)
+    start = datetime.combine(tomorrow, datetime.min.time(), tz)
+    try:
+        response = requests.get("https://graph.microsoft.com/v1.0/me/calendarView",
+            headers={"Authorization": "Bearer " + token, "Prefer": 'outlook.timezone="UTC"'},
+            params={"startDateTime": start.isoformat(), "endDateTime": (start+timedelta(days=7)).isoformat(),
+                    "$select": "start,end,isCancelled,showAs", "$top": 500},
+            allow_redirects=False, timeout=10)
+        response.raise_for_status()
+        events = response.json()
+        if events.get("@odata.nextLink") or not isinstance(events["value"], list):
+            raise ValueError("Incomplete calendar")
+        busy = [(_utc(e["start"]), _utc(e["end"])) for e in events["value"]
+                if not e.get("isCancelled") and e.get("showAs") != "free"]
+        if any(end <= begin for begin, end in busy):
+            raise ValueError("Invalid calendar range")
+    except (ValueError, KeyError, TypeError, AttributeError, requests.RequestException):
+        raise HTTPException(503, "Calendar availability cannot be verified. Please try again later.") from None
+    weekend = {4, 5} if zone == "Asia/Riyadh" else {5, 6}
+    slots = []
+    for days in range(7):
+        for hour in range(9, 17):
+            slot = start + timedelta(days=days, hours=hour)
+            if slot.weekday() in weekend or slot < now + timedelta(hours=12):
+                continue
+            if not any(slot - BUFFER < end and slot + LENGTH + BUFFER > begin for begin, end in busy):
+                slots.append(slot.astimezone(UTC))
+    return slots
+
+
+def issue(db, application_id, company, owner, zone):
+    if zone not in ("Asia/Dubai", "Asia/Riyadh"):
+        raise HTTPException(422, "Choose Dubai or Riyadh time.")
+    account, _ = _account(db, owner)
+    token = secrets.token_urlsafe(32)
+    with db.get_cursor() as (cur, _):
+        cur.execute("""INSERT INTO interview_booking_links
+            (application_id,application_version,company_id,organizer_id,account_id,zone,token_digest,expires_at)
+            SELECT a.id,a.version,a.company_id,%s,%s,%s,%s,now()+interval '48 hours'
+            FROM job_applications a WHERE a.id=%s AND a.company_id=%s AND a.status='shortlisted'
+            AND NOT EXISTS (SELECT 1 FROM scheduled_interviews s
+                WHERE s.job_application_id=a.id AND s.status='scheduled')
+            ON CONFLICT (application_id) DO UPDATE SET
+                application_version=EXCLUDED.application_version,
+                organizer_id=EXCLUDED.organizer_id,account_id=EXCLUDED.account_id,
+                zone=EXCLUDED.zone,token_digest=EXCLUDED.token_digest,expires_at=EXCLUDED.expires_at
+            WHERE interview_booking_links.slot IS NULL RETURNING application_id""",
+            (owner, account, zone, _digest(token), application_id, company))
+        if not cur.fetchone():
+            raise HTTPException(409, "Only shortlisted applicants without a booking can receive a link.")
+    return "/interview-booking#" + token
+
+
+def availability(db, token, selected=None):
+    digest = _digest(token)
+    with db.get_cursor() as (cur, _):
+        cur.execute("""SELECT b.*, a.candidate_name,a.normalized_email,p.title
+            FROM interview_booking_links b
+            JOIN job_applications a ON a.id=b.application_id AND a.company_id=b.company_id
+            JOIN job_application_pages p ON p.id=a.page_id AND p.company_id=b.company_id
+            JOIN tenant_companies c ON c.id=b.company_id
+            WHERE b.token_digest=%s AND b.expires_at>now() AND b.slot IS NULL
+            AND c.is_active IS TRUE AND a.status='shortlisted' AND a.version=b.application_version
+            AND NOT EXISTS(SELECT 1 FROM scheduled_interviews s
+                WHERE s.job_application_id=a.id AND s.status='scheduled')""", (digest,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(410, "This link has expired or is no longer available.")
+        cur.execute("""SELECT slot FROM interview_booking_links WHERE account_id=%s AND slot>now()""",
+                    (row["account_id"],))
+        reserved = {r["slot"] for r in cur.fetchall()}
+        cur.execute("""SELECT (interview_date+interview_time) AT TIME ZONE COALESCE(NULLIF(time_zone,''),'UTC') AS begins,
+            duration_minutes FROM scheduled_interviews WHERE status='scheduled'
+            AND (calendar_account_id=%s OR created_by::text=%s)
+            AND interview_date BETWEEN current_date-1 AND current_date+9""",
+            (row["account_id"], str(row["organizer_id"])))
+        local_busy = [(r["begins"], r["begins"]+timedelta(minutes=r["duration_minutes"] or 60))
+                      for r in cur.fetchall() if r["begins"]]
+    owner, company = row["organizer_id"], row["company_id"]
+    user = db.get_hr_task_user(owner, company)
+    if not user or user["user_type"] not in ("tenant_admin", "super_admin"):
+        raise HTTPException(410, "This organizer is no longer available.")
+    account, access = _account(db, owner, row["account_id"])
+    zone = row["zone"]
+    # Never accept a client-supplied attendee, duration, organizer or arbitrary date.
+    choices = {s.isoformat(): s for s in free_slots(access, zone, datetime.now(UTC))
+               if s not in reserved and not any(s-BUFFER < end and s+LENGTH+BUFFER > start
+                                               for start, end in local_busy)}
+    if selected is None:
+        return {"zone": zone, "slots": list(choices)}
+    if not isinstance(selected, str) or selected not in choices:
+        raise HTTPException(409, "Choose another available time.")
+    slot = choices[selected]
+    # Commit a unique reservation BEFORE dispatch. An uncertain provider result
+    # leaves a hold for manual reconciliation instead of risking a duplicate.
+    try:
+        with db.get_cursor() as (cur, _):
+            cur.execute("""UPDATE interview_booking_links b SET slot=%s
+                WHERE token_digest=%s AND expires_at>now() AND slot IS NULL
+                AND EXISTS (SELECT 1 FROM job_applications a WHERE a.id=b.application_id
+                    AND a.company_id=b.company_id AND a.status='shortlisted' AND a.version=b.application_version)
+                AND NOT EXISTS (SELECT 1 FROM scheduled_interviews s
+                    WHERE s.job_application_id=b.application_id AND s.status='scheduled')
+                RETURNING application_id""", (slot, digest))
+            if not cur.fetchone():
+                raise HTTPException(409, "This interview is no longer available.")
+    except IntegrityError:
+        raise HTTPException(409, "Choose another available time.") from None
+    local = slot.astimezone(ZoneInfo(zone))
+    event = calendar_service._create_teams_meeting(access, subject="Interview: " + row["title"],
+        start_iso=slot.isoformat(), duration_minutes=30, attendee_email=row["normalized_email"], organizer_user="me")
+    pending = HTTPException(503, "Contact the recruiter to confirm your booking. Do not book again.")
+    if not event.get("success") or not event.get("event_id"):
+        raise pending
+    try:
+        interview = db.schedule_interview(dict(candidate_name=row["candidate_name"],
+            candidate_email=row["normalized_email"], position=row["title"], job_application_id=row["application_id"],
+            company_id=company, created_by=owner, interview_type="Video Interview", duration=30,
+            interview_date=local.date(), interview_time=local.strftime("%H:%M"), time_zone=zone,
+            interviewer=user["email"], notes="", meeting_provider="teams", calendar_account_id=account,
+            meeting_event_id=event["event_id"], meeting_join_url=event["join_url"], location=event["join_url"]))
+        if not interview:
+            raise ValueError("Missing interview")
+        with db.get_cursor() as (cur, _):
+            cur.execute("UPDATE interview_booking_links SET interview_id=%s WHERE token_digest=%s", (interview, digest))
+    except Exception:
+        raise pending from None
+    return {"booked": True}

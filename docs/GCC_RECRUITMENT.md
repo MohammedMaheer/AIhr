@@ -27,6 +27,14 @@ These are advertised capabilities, not independently tested performance or accur
 
 Recognized bilingual briefs share one scoring input only when the full brief and strict criteria agree. For example, "Network engineer in KSA with at least 2 years of experience. Required skills: CCNA." and "مهندس شبكات في السعودية بخبرة لا تقل عن سنتين. المهارات المطلوبة: سي سي إن إيه." reuse one verified assessment for the same document version, workspace, keywords, model and prompt. Extra conditions, unsupported wording or a custom title bypass this shortcut. The underlying model may still vary when a fresh assessment is required. Identical scores measure consistency, not hiring accuracy.
 
+## Candidate booking pilot
+
+Disabled by default. In a test environment, apply `deploy/vps/migrations/20261229_booking_pilot.sql` and set `SMARTHR_BOOKING_PILOT=1`. Use a tenant or super admin with delegated Microsoft calendar access. Shortlist a fictional applicant, choose **Self-booking**, confirm the role time zone and copy the private link. Only send it to the approved test inbox. The token is a bearer secret: never include the URL in support tickets or analytics.
+
+Links last 48 hours. Replacing an unused link invalidates it. The organizer's default Outlook calendar and scheduled SmartHR interviews are checked again on submission. Slots run tomorrow through seven days out, with at least 12 hours of notice. Starts are hourly from 09:00 through 16:00, 30 minutes per interview, with a 15-minute buffer. Dubai excludes Saturday/Sunday and Riyadh excludes Friday/Saturday. No app-only mailbox fallback.
+
+Before public activation, check delivery, time zone and cancellations in a controlled real calendar. A reserved slot without an interview ID indicates a possible remote write. Have the organizer reconcile it against Outlook and SmartHR before any retry. Do not blindly release holds. Database reservations serialize competing pilot bookings, not unrelated writes made directly in Outlook. To suspend new bookings, turn off the flag; keep reservations for reconciliation.
+
 ## Next experiments, in priority order
 
 | Pilot | Evidence to collect before rollout |

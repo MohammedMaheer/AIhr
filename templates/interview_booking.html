@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Interview time | Efforts Solutions</title>
+  <style>
+    *{box-sizing:border-box}body{background:#f6f8fc;color:#172638;font:16px/1.5 system-ui,sans-serif;margin:0}
+    main{max-width:560px;margin:8vh auto;padding:24px}h1{font-size:26px;line-height:1.25}
+    strong{color:#1d5283}select,button{display:block;width:100%;font:inherit;margin:12px 0;padding:12px;border-radius:8px}
+    select{border:1px solid #aabaca;background:white;color:inherit}button{background:#2255cc;color:white;border:0;cursor:pointer}
+    button:disabled{opacity:.55}[hidden]{display:none}p{overflow-wrap:anywhere}
+  </style>
+</head>
+<body>
+  <main>
+    <strong>Efforts Solutions</strong>
+    <h1>Choose an interview time</h1>
+    <p>Microsoft Teams · 30 minutes</p>
+    <p id="status" role="status">Checking availability…</p>
+    <form hidden>
+      <label>Interview time<select required></select></label>
+      <button>Confirm interview</button>
+    </form>
+  </main>
+  <script>
+    const token = location.hash.slice(1);
+    const form = document.querySelector('form'), select = form.querySelector('select');
+    const statusLine = document.getElementById('status');
+    async function request(slot) {
+      const response = await fetch('/api/public/interview-booking', {
+        method:'POST', credentials:'omit', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({token, slot})
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Contact the recruiter for assistance.');
+      return data;
+    }
+    request().then(({slots,zone}) => {
+      const formatter = new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:zone});
+      statusLine.textContent = slots.length ? 'All times in ' + zone.split('/')[1] + ' time.' : 'No times are available. Please contact your recruiter.';
+      select.add(new Option('Select a time', ''));
+      slots.forEach(slot => select.add(new Option(formatter.format(new Date(slot)), slot)));
+      form.hidden = !slots.length;
+    }).catch(error => { statusLine.textContent = error.message; });
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (form.hidden) return;
+      form.hidden = true;
+      statusLine.textContent = 'Confirming your interview…';
+      try {
+        const data = await request(select.value);
+        if (!data.booked) throw new Error('Please contact your recruiter to confirm.');
+        statusLine.textContent = 'Interview confirmed. Check your inbox for the Teams invitation.';
+        history.replaceState(null,'',location.pathname);
+      } catch (error) { statusLine.textContent = error.message + ' Contact your recruiter if you need help.'; }
+    };
+  </script>
+</body>
+</html>

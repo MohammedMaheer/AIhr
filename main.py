@@ -104,7 +104,7 @@ from google.protobuf import timestamp_pb2
 from search_criteria import parse_search_criteria, apply_criteria_to_results
 from services.llm_cache import PreparationCache
 from services.search_reuse import SearchReuse
-from services.assessment_context import assessment_prompt, employment_months, experience_label, ground_experience
+from services.assessment_context import assessment_prompt, assessment_experience, experience_label, ground_experience
 from services.document_validation import validate_docx_archive
 from services.resume_folders import normalize_folders, source_in_folders
 from services.resume_filters import normalize_filters
@@ -3910,7 +3910,9 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
                 resume_content=_untrusted_prompt_data(resume_content, "resume")
             ))
 
-            months = employment_months(resume_content)
+            months, role_label = assessment_experience(resume_content, query, job_title)
+            if role_label:
+                hr_scorecard_prompt = f"Use {role_label} for relevant_experience from dated roles.\n" + hr_scorecard_prompt
             if months:
                 hr_scorecard_prompt = (
                     f"Use {experience_label(months)} for total employment, calculated from corroborated CV dates. "
@@ -4144,7 +4146,7 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
 
                 try:
                     scorecard_json = json.loads(clean_text)
-                    ground_experience(scorecard_json, months)
+                    ground_experience(scorecard_json, months, role_label)
                     if standardized_keywords and strict_criteria is not None:
                         _sanitize_scorecard_identity(scorecard_json, file_path)
                         if _assessment_rejected_before_keywords(scorecard_json, strict_criteria):

@@ -104,6 +104,10 @@ def test_not_inferred_from_script_preferences_or_age():
      "مهندس بنية تحتية لتقنية المعلومات في السعودية بخبرة سنتين. المهارات المطلوبة: ويندوز."),
     ("Data analyst in Dubai with 2-4 years of experience. Required skills: SQL.",
      "محلل بيانات في دبي بخبرة من ٢ إلى ٤ سنوات. المهارات المطلوبة: SQL."),
+    ("Software engineer in UAE with at least 2 years of experience. Required skills: Python.",
+     "مهندس برمجيات في الإمارات بخبرة لا تقل عن سنتين. المهارات المطلوبة: بايثون."),
+    ("Network engineer in KSA with at least 3 years of experience. Required skills: CCNA.",
+     "مهندس شبكات في السعودية بخبرة لا تقل عن ٣ سنوات. المهارات المطلوبة: CCNA."),
 ])
 def test_bilingual_embedding_input_and_criteria(en, ar):
     assert gulf_search.retrieval_text(ar).casefold() == en.casefold()

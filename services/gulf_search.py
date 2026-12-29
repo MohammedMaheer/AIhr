@@ -127,9 +127,10 @@ def retrieval_text(text):
     # Clause separators protect the parser but distort sentence embeddings.
     # Use natural phrasing for retrieval only; never change the strict criteria.
     value = search_text(_roles(fold(text)), retrieval=True)
+    value = re.sub(r"\b(?:لا [يت]قل عن|بحد ادنى)\s+(?=\d+(?:\.\d+)? years\b)", "at least ", value)
     value = re.sub(r" ?; in ", " in ", value)
     value = re.sub(r"(?:مع\s+)?(?:;\s*experience\s*)+(?:من\s+)?"
-                   r"((?:(?:more than|less than|up to)\s+)?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)? years)\b",
+                   r"((?:(?:at least|more than|less than|up to)\s+)?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)? years)\b",
                    r"with \1 of experience", value)
     value = re.sub(r"[,.;]? ?; (required skills|languages):", r". \1:", value)
     return value.removeprefix(". ").strip()

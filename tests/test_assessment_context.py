@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services.assessment_context import assessment_prompt, employment_months, ground_experience
+from services.assessment_context import assessment_experience, assessment_prompt, employment_months, ground_experience
+from search_criteria import _extract_candidate_years
 from vps_local.profile_extractor import extract_years_from_text
 from services.scorecard_cache import signature
 
@@ -77,3 +78,71 @@ def test_incomplete_histories_do_not_override_existing_totals(extra):
     assert employment_months(text + extra) is None
     assert employment_months(text.replace("3 years", "9 years")) is None
     assert employment_months(text.replace("Work experience", "Training")) is None
+
+
+@pytest.mark.parametrize("role,expected", [
+    ("IT infrastructure engineer", "5 years"),
+    ("مهندس بنية تحتية لتقنية المعلومات", "5 years"),
+    ("Network Engineer", "At least 3 years"),
+    ("مهندس شبكات", "At least 3 years"),
+])
+def test_adjacent_work_needs_local_evidence_and_cannot_replace_total(role, expected):
+    text = """5 years of experience
+    Professional experience
+    NOC Engineer Jan 2018 - Jan 2020
+    Supported the network and assisted the systems team.
+    IT Support Engineer Jan 2020 - Jan 2022
+    Maintained servers and network infrastructure.
+    NOC Engineer Jan 2022 - Jan 2023
+    Education"""
+    months, label = assessment_experience(text, role, "Position")
+    assert (months, label) == (60, expected)
+    for estimate in ("2 years", "8 years"):
+        card = {"candidate_overview": {"experience_years": "6 years"},
+                "experience_fit_analysis": {"relevant_experience": estimate}}
+        ground_experience(card, months, label)
+        assert card["experience_fit_analysis"]["relevant_experience"] == expected
+        assert _extract_candidate_years(card) == 5
+    without_evidence = text.replace("Maintained servers and network infrastructure.", "")
+    assert assessment_experience(without_evidence, role, "") == (60, "At least 3 years")
+
+
+def test_fragmented_dates_prove_a_minimum_not_an_exact_total():
+    text = """Work History
+    Accountant
+    Several paragraphs of unrelated text.
+    More details
+    Jan 2023 - Present
+    Education
+    Diploma 2016 - 2019
+    Assistant Accountant
+    Example Trading
+    Feb 2020 - Sep 2021"""
+    for role in ("Accountant", "محاسب"):
+        months, label = assessment_experience(text, role, "")
+        assert (months, label) == (None, "At least 1 year 7 months")
+        card = {"candidate_overview": {"experience_years": "5 years"},
+                "experience_fit_analysis": {"relevant_experience": "4 years"}}
+        ground_experience(card, months, label)
+        assert _extract_candidate_years(card) == 5
+        assert card["experience_fit_analysis"]["relevant_experience"] == label
+        card["candidate_overview"]["experience_years"] = "1 year"
+        ground_experience(card, months, label)
+        assert card["experience_fit_analysis"]["relevant_experience"] == "Not provided"
+
+
+def test_overlapping_software_roles_and_unrelated_job():
+    text = """4 years of experience
+    Work history
+    Software Engineer Jan 2019 - Jan 2021
+    Web Developer Jan 2020 - Jan 2022
+    Sales Manager Jan 2022 - Jan 2023"""
+    for query in ("Software engineer in UAE", "مهندس برمجيات في الإمارات"):
+        assert assessment_experience(text, query, "") == (48, "At least 3 years")
+    assert assessment_experience(text, "Software engineer or accountant", "Accountant") == (48, None)
+    assert assessment_experience(text, "Unrecognized", "Position") == (48, None)
+
+
+@pytest.mark.parametrize("title", ["Intern Accountant", "Assistant Accountant Diploma", "Reporting to Accountant"])
+def test_fragmented_dates_do_not_promote_non_job_titles(title):
+    assert assessment_experience("Work history\n" + title + "\nJan 2019 - Jan 2021", "Accountant", "") == (None, None)

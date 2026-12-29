@@ -104,7 +104,8 @@ from google.protobuf import timestamp_pb2
 from search_criteria import parse_search_criteria, apply_criteria_to_results
 from services.llm_cache import PreparationCache
 from services.search_reuse import SearchReuse
-from services.assessment_context import assessment_prompt, assessment_experience, experience_label, ground_experience
+from services.assessment_context import assessment_prompt, assessment_experience, experience_label, experience_status, ground_experience
+from services.gulf_search import canonical_brief
 from services.document_validation import validate_docx_archive
 from services.resume_folders import normalize_folders, source_in_folders
 from services.resume_filters import normalize_filters
@@ -3883,11 +3884,22 @@ def _assessment_rejected_before_keywords(scorecard, criteria):
     return any(miss['criterion'] in {'location', 'experience_years', 'language'} for miss in verdict['misses'])
 
 
+def _scoring_brief(query, job_title):
+    brief = canonical_brief(query, job_title)
+    if brief and parse_search_criteria(brief[0]) == parse_search_criteria(query):
+        return brief
+    return None
+
+
 async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_title: str = "Position", standardized_keywords: List[str] = None, token_tracker: TokenTracker = None, file_path: Optional[str] = None, user_context: Optional[dict] = None, *, strict_criteria=None) -> Dict[str, Any]:
     """Generate comprehensive HR scorecard analysis for resume screening"""
     print(f"\n🏢 HR SCORECARD ANALYSIS STARTING")
     print(f"📝 Job requirements: '{query[:100]}...'")
     print(f"📄 Resume content length: {len(resume_content)} characters")
+
+    brief = _scoring_brief(query, job_title)
+    if brief:
+        query, job_title = brief
 
     # Retry configuration
     max_retries = 2
@@ -3926,7 +3938,7 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
             ]
 
             generate_content_config = types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0),
-                temperature=0.2,  # Lower temperature for consistent HR analysis
+                temperature=0.0 if brief else 0.2,
                 response_mime_type="application/json" if using_deepseek() else None,
                 top_p=0.8,
                 # 10000 = comfortable headroom for Gemini 2.5 Flash (which
@@ -4147,6 +4159,8 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
                 try:
                     scorecard_json = json.loads(clean_text)
                     ground_experience(scorecard_json, months, role_label)
+                    if isinstance(scorecard_json, dict):
+                        scorecard_json["experience_status"] = experience_status(resume_content, months)
                     if standardized_keywords and strict_criteria is not None:
                         _sanitize_scorecard_identity(scorecard_json, file_path)
                         if _assessment_rejected_before_keywords(scorecard_json, strict_criteria):
@@ -9564,13 +9578,21 @@ async def run_hr_scorecard_task(task_payload):
                      'token_usage': token_tracker.get_summary()}, lease[1] if lease else None)
                 return {'success': True, 'results': 0, 'message': 'No searchable CVs in the selected folders'}
 
-        # Run both keyword-extraction LLM calls in parallel (was sequential)
+        # Keep history and strict filtering on the original request. Equivalent
+        # bilingual briefs share preparation, document scoring and cache keys.
         await asyncio.to_thread(update_task_status, task_id, 'running', {'step': 'extracting_keywords'})
-
-        jd_keyword_result, search_optimization = await asyncio.gather(
-            asyncio.to_thread(_prepare_search_input, "keywords", query, user_data, token_tracker),
-            asyncio.to_thread(_prepare_search_input, "query", query, user_data, token_tracker),
-        )
+        brief = _scoring_brief(query, job_title)
+        scoring_query, scoring_title = brief or (query, job_title)
+        if brief:
+            jd_keyword_result = await asyncio.to_thread(
+                _prepare_search_input, "keywords", scoring_query, user_data, token_tracker)
+            optimized_query = scoring_query
+        else:
+            jd_keyword_result, search_optimization = await asyncio.gather(
+                asyncio.to_thread(_prepare_search_input, "keywords", query, user_data, token_tracker),
+                asyncio.to_thread(_prepare_search_input, "query", query, user_data, token_tracker),
+            )
+            optimized_query = search_optimization.get('optimized_query', query)
         standardized_keywords = jd_keyword_result.get('all_keywords', [])
 
         if len(standardized_keywords) == 0:
@@ -9579,8 +9601,6 @@ async def run_hr_scorecard_task(task_payload):
                 raise PermanentTaskError(error_msg)
             update_task_status(task_id, 'failed', error=error_msg)
             return {"success": False, "error": error_msg}
-
-        optimized_query = search_optimization.get('optimized_query', query)
 
         # Vector search using company-specific datastore
         await asyncio.to_thread(update_task_status, task_id, 'running', {'step': 'searching_candidates'})
@@ -9617,7 +9637,7 @@ async def run_hr_scorecard_task(task_payload):
             folder_filters=folder_filters,
             resume_filters=resume_filters,
             criteria_query=query,
-            email_context_query=job_title,
+            email_context_query=scoring_title,
         )
 
         response = await asyncio.to_thread(client.search, request_obj)
@@ -9677,7 +9697,7 @@ async def run_hr_scorecard_task(task_payload):
             'progress_percent': 0,
         })
 
-        from services.scorecard_cache import signature as scorecard_signature
+        from services.scorecard_cache import assessment_lock, signature as scorecard_signature
         from services.analysis_quality import verified_scorecard
 
         db_cache = None
@@ -9748,11 +9768,11 @@ async def run_hr_scorecard_task(task_payload):
                             blob.reload()
                             return blob.generation
                         version = await asyncio.to_thread(_resume_version)
-                        jd_hash = scorecard_signature(query, job_title, user_bucket,
+                        jd_hash = scorecard_signature(scoring_query, scoring_title, user_bucket,
                             file_path_for_cache, version, assessment_prompt(HR_SCORECARD_PROMPT),
                             keywords=standardized_keywords,
                             auxiliary_prompts=(ENTITY_EXTRACTION_PROMPT, SCORECARD_PROMPT,
-                                               KEYWORD_MATCHING_PROMPT))
+                                               KEYWORD_MATCHING_PROMPT) + (("bilingual-brief-v1",) if brief else ()))
                     except Exception:
                         logging.warning("Resume metadata unavailable; bypassing scorecard cache.")
 
@@ -9855,7 +9875,7 @@ async def run_hr_scorecard_task(task_payload):
                         assessment_options['strict_criteria'] = task_search_criteria
                     async with sem:
                         hr_analysis = await analyze_resume_with_hr_scorecard(
-                            file_content, query, job_title,
+                            file_content, scoring_query, scoring_title,
                             standardized_keywords, token_tracker,
                             file_path=file_path_for_cache, user_context=user, **assessment_options
                         )
@@ -9920,7 +9940,11 @@ async def run_hr_scorecard_task(task_payload):
         from services.task_queue import fill_candidates
 
         async def _assess_exact(index, item):
-            row = await _process_one(index, item)
+            if brief and db_cache and item.document:
+                async with assessment_lock(cache_company_id, user_bucket, item.document.name, brief):
+                    row = await _process_one(index, item)
+            else:
+                row = await _process_one(index, item)
             if not verified_scorecard(row.get('gemini_analysis')):
                 return None
             matches = apply_criteria_to_results([row], task_search_criteria, strict=True, min_kept=0)
@@ -11521,7 +11545,26 @@ def _application_amount(value, label):
     return format(amount.normalize(), 'f')
 
 
-def _application_settings(value):
+def _application_arabic(value, questions):
+    """Bind each translation to its source question, never just its position."""
+    if not isinstance(value, dict) or value.get("reviewed") is not True:
+        raise HTTPException(status_code=422, detail="Review both versions of the job terms and pay before saving.")
+    result = {"reviewed": True}
+    for key, minimum, maximum in (("title", 2, 180), ("description", 20, 12000)):
+        raw = value.get(key)
+        if not isinstance(raw, str) or len(raw) > maximum or len(_sanitize_user_text(raw, maximum)) < minimum:
+            raise HTTPException(status_code=422, detail=f"Enter an Arabic {key} of {minimum} to {maximum} characters.")
+        result[key] = _sanitize_user_text(raw, maximum)
+    translations = value.get("questions", {})
+    if not isinstance(translations, dict) or len(translations) > 6 or (
+            questions is not None and not set(translations).issubset(questions)):
+        raise HTTPException(status_code=422, detail="Review the Arabic questions against the current job page.")
+    translated = _application_questions(list(translations.values()))
+    result["questions"] = dict(zip(translations, translated))
+    return result
+
+
+def _application_settings(value, questions=None):
     if value is None:
         value = {}
     if not isinstance(value, dict):
@@ -11577,6 +11620,7 @@ def _application_settings(value):
         clean_fields[key] = selected
 
     return {
+        **({"arabic": _application_arabic(value["arabic"], questions)} if "arabic" in value else {}),
         'banner': {'headline': headline, 'image_url': banner_image_url, 'color': banner_color.lower()},
         'work_arrangement': arrangement,
         'resume_policy': resume_policy,
@@ -11598,9 +11642,9 @@ def _application_page_fields(payload):
     employment_type = _sanitize_user_text(payload.get('employment_type') or 'Full-time', 80)
     if len(title) < 2 or len(description) < 20:
         raise HTTPException(status_code=422, detail='Add a job title and a description of at least 20 characters.')
-    return (title, description, location, employment_type,
-            _application_questions(payload.get('custom_questions', [])),
-            _application_settings(payload.get('application_settings')))
+    questions = _application_questions(payload.get('custom_questions', []))
+    return (title, description, location, employment_type, questions,
+            _application_settings(payload.get('application_settings'), questions))
 
 
 def _application_company_id(user, requested_company_id=None):
@@ -11835,6 +11879,7 @@ async def submit_public_application(
     portfolio_url: str = Form(''),
     answers: str = Form('{}'),
     page_version: Optional[int] = Form(None, ge=1),
+    application_language: str = Form('en'),
     consent: bool = Form(False),
     company_website: str = Form(''),
 ):
@@ -11869,6 +11914,7 @@ async def submit_public_application(
     if page_version is not None and page_version != page['version']:
         raise HTTPException(status_code=409, detail=changed_message)
     settings = _application_settings(page.get('application_settings'))
+    localized = settings.get('arabic', {}).get('questions', {}) if application_language == 'ar' else {}
     fields = settings['fields']
     phone_value = _sanitize_user_text(phone, 40) if fields['phone'] else ''
     location_value = _sanitize_user_text(location, 180) if fields['location'] else ''
@@ -11954,7 +12000,7 @@ async def submit_public_application(
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,NOW(),%s) RETURNING id''',
                 (page['id'], company_id, name, email_value, phone_value, location_value, experience,
                  linkedin_value, resume_link, portfolio_value, json.dumps(clean_answers),
-                 json.dumps({key: questions[int(key)] for key in clean_answers}),
+                 json.dumps({key: localized.get(questions[int(key)], questions[int(key)]) for key in clean_answers}),
                  'processing' if has_upload else 'received'))
             application_id = cursor.fetchone()['id']
     except IntegrityError as exc:
@@ -12150,13 +12196,17 @@ async def delete_empty_job_application_page(page_id: int, request: Request, comp
 @app.get('/api/job-application-pages/{page_id}/applications.csv')
 @limiter.limit('20/minute')
 async def export_job_applications_csv(page_id: int, request: Request, company_id: Optional[int] = None,
+                                      onboarding: bool = False,
                                       user: dict = Depends(require_auth)):
     import csv
+    if onboarding and user.get('user_type') not in {'super_admin', 'tenant_admin'}:
+        raise HTTPException(status_code=403, detail='Onboarding exports require a workspace administrator.')
     company_id = _application_company_id(user, company_id)
     db = get_db_manager()
     with db.get_cursor() as (cursor, _conn):
         cursor.execute('''SELECT title FROM job_application_pages WHERE id=%s AND company_id=%s''', (page_id, company_id))
-        if not cursor.fetchone():
+        page = cursor.fetchone()
+        if not page:
             raise HTTPException(status_code=404, detail='Job page not found.')
     def csv_safe(value):
         if isinstance(value, str) and re.match(r'^[\s\x00-\x1f]*[=+\-@]', value):
@@ -12166,6 +12216,15 @@ async def export_job_applications_csv(page_id: int, request: Request, company_id
     def csv_stream():
         output = io.StringIO(newline='')
         writer = csv.writer(output)
+        if onboarding:
+            writer.writerow(['Name', 'Email', 'Role'])
+            with db.get_cursor() as (cursor, _conn):
+                cursor.execute("""SELECT candidate_name, normalized_email FROM job_applications
+                    WHERE page_id=%s AND company_id=%s AND status='hired' ORDER BY id""", (page_id, company_id))
+                for row in cursor.fetchall():
+                    writer.writerow([csv_safe(row['candidate_name']), csv_safe(row['normalized_email']), csv_safe(page['title'])])
+            yield output.getvalue()
+            return
         writer.writerow(['Name','Email','Phone','Location','Experience (years)','LinkedIn','Resume link','Portfolio link','Status','CV indexed','Received'])
         yield output.getvalue()
         output.seek(0); output.truncate(0)
@@ -12185,8 +12244,9 @@ async def export_job_applications_csv(page_id: int, request: Request, company_id
                 # A disconnected browser must not return an open transaction to the pool.
                 conn.rollback()
 
+    prefix = 'onboarding' if onboarding else 'job-applications'
     return StreamingResponse(csv_stream(), media_type='text/csv; charset=utf-8',
-        headers={'Content-Disposition': f'attachment; filename="job-applications-{page_id}.csv"',
+        headers={'Content-Disposition': f'attachment; filename="{prefix}-{page_id}.csv"',
                  'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff'})
 
 

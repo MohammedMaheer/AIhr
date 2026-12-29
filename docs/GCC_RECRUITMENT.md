@@ -14,12 +14,18 @@ These are advertised capabilities, not independently tested performance or accur
 
 ## Recruiter walkthrough
 
-1. In Job Applications, create or edit a role. Include Arabic and English paragraphs in the description for bilingual openings. Recruiter text is never machine-translated.
+1. In Job Applications, create or edit a role. Enable **Add an Arabic version** to write the Arabic title, description and custom questions. Review both versions, including compensation, before saving. A translation is bound to its source question, not just its row number. Recruiter text is never machine-translated.
 2. Pick the actual pay currency and period. AED, SAR, QAR, KWD, BHD and OMR are suggested. Pay precision remains the existing two decimal places.
 3. Add relevant Gulf screening questions one at a time. All remain optional and editable. Only unmodified presets have a built-in Arabic version. Do not request identity numbers or documents here.
 4. Preview both languages. Publish and use **Copy bilingual invite**. It contains the public role title, location and two links to the same job, not applicant data. The usual single-link button still works.
 5. The candidate can switch in place. The file and answers stay in that tab, not in persistent browser storage. The explicit link language overrides the browser preference. Native browser prompts may follow the device language.
 6. Review answers manually. Choose the correct Gulf city when scheduling. A 10:00 interview in Dubai or Muscat is 06:00 UTC; in Riyadh, Kuwait City, Manama or Doha it is 07:00 UTC.
+
+7. Switch the applicant review table to Arabic using **العربية**. Recruiter-written answers and candidate text remain unchanged. **Hires CSV** exports only name, email and role for hired applicants in this workspace, for tenant admins and super admins. It does not sync to an external HR system.
+
+## Search consistency
+
+Recognized bilingual briefs share one scoring input only when the full brief and strict criteria agree. For example, "Network engineer in KSA with at least 2 years of experience. Required skills: CCNA." and "مهندس شبكات في السعودية بخبرة لا تقل عن سنتين. المهارات المطلوبة: سي سي إن إيه." reuse one verified assessment for the same document version, workspace, keywords, model and prompt. Extra conditions, unsupported wording or a custom title bypass this shortcut. The underlying model may still vary when a fresh assessment is required. Identical scores measure consistency, not hiring accuracy.
 
 ## Next experiments, in priority order
 

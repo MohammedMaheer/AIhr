@@ -1834,6 +1834,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
         const lowerQuery = query.toLowerCase();
 
+        // Prefer an explicit Arabic role over a Latin keyword later in the brief.
+        const arabicRole = query.trim().match(/^(?:مهندس(?:ة)? برمجيات|مهندس شبكات|مهندس (?:ال)?بنية (?:ال)?تحتية لتقنية المعلومات|محاسب(?:ة)?|محلل(?:ة)? بيانات|مدير مش(?:روع|اريع))(?=\s|[،,.]|$)/u);
+        if (arabicRole) return arabicRole[0];
+
         // Common job title patterns
         const titlePatterns = [
             // Direct matches
@@ -2732,6 +2736,9 @@ document.addEventListener('DOMContentLoaded', function () {
                             <div class="professional-candidate-location">
                                 <i class="fas fa-map-marker-alt"></i>
                                 ${esc(candidateLocation)} &bull; ${esc(experienceLabel)}
+                                ${analysisData?.experience_status === 'date_conflict'
+                                    ? '<span class="block font-medium"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> Check CV dates: an end date precedes its start.</span>'
+                                    : analysisData?.experience_status === 'estimated' ? ' (estimated)' : ''}
                             </div>
                             <div class="professional-contact-info">
                                 <div class="professional-contact-item">

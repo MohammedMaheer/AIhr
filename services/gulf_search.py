@@ -1,4 +1,4 @@
-"""Bounded Arabic vocabulary for search. Never translate the stored CV or the AI prompt."""
+"""Bounded bilingual search vocabulary. Never translate CVs or free-form job descriptions."""
 import re
 import unicodedata
 
@@ -38,7 +38,7 @@ _PLACES = {
 _places = _vocabulary(_PLACES, prefixes="ب?")
 _IN_PLACE = re.compile(r"\bفي\s+(?=(?:" + "|".join(_PLACES) + r")\b)", re.I)
 
-_skills = _vocabulary({
+_SKILLS = {
     "Python": "بايثون", "Java": "جافا", "JavaScript": "جافا سكريبت|جافاسكريبت|جافا سكربت",
     "React": "رياكت", "Excel": "إكسل|إكسيل", "SQL": "إس كيو إل",
     "Windows": "ويندوز", "Cisco": "سيسكو", "Linux": "لينكس", "CCNA": "سي سي إن إيه",
@@ -49,21 +49,23 @@ _skills = _vocabulary({
     "VAT": "ضريبة القيمة المضافة", "procurement": "المشتريات",
     "customer service": "خدمة العملاء", "digital marketing": "التسويق الرقمي",
     "sales": "المبيعات", "recruitment": "التوظيف", "logistics": "الخدمات اللوجستية",
-}, prefixes="و?")
+}
+_skills = _vocabulary(_SKILLS, prefixes="و?")
 
 _languages = _vocabulary({
     "Arabic": "العربية|عربي|العربيه|اللغة العربية", "English": "الإنجليزية|الانجليزيه|الإنكليزية|انجليزي|اللغة الإنجليزية",
     "Hindi": "الهندية", "Urdu": "الأردية|الأوردو", "French": "الفرنسية",
 }, prefixes="و?")
 
-_roles = _vocabulary({
+_ROLES = {
     "software engineer": "مهندس برمجيات|مهندسة برمجيات", "accountant": "محاسب|محاسبة",
     "developer": "مطور|مطورة", "data analyst": "محلل بيانات|محللة بيانات",
     "project manager": "مدير مشروع|مدير مشاريع", "sales manager": "مدير مبيعات",
     "sales executive": "مندوب مبيعات", "civil engineer": "مهندس مدني",
     "cybersecurity engineer": "مهندس أمن سيبراني", "network engineer": "مهندس شبكات",
     "IT infrastructure engineer": "مهندس بنية تحتية لتقنية المعلومات|مهندس البنية التحتية لتقنية المعلومات",
-})
+}
+_roles = _vocabulary(_ROLES)
 
 _UNCERTAIN = re.compile(r"\b(?:غير|لم|لا|ليس|بدون|مفترض|متوقع|مستنتج|يتعلم|ينوي)\b")
 _NON_CURRENT = re.compile(r"(?:الانتقال|للانتقال|السفر|سابقا|سابق|المفضل|المرغوب|الجنسية|العملاء|مشروع|مستعد)")
@@ -134,6 +136,48 @@ def retrieval_text(text):
                    r"with \1 of experience", value)
     value = re.sub(r"[,.;]? ?; (required skills|languages):", r". \1:", value)
     return value.removeprefix(". ").strip()
+
+
+_BRIEF = re.compile(
+    r"(?P<role>[a-z ]{2,64}) in (?P<place>[a-z ]{2,30}) with "
+    r"(?P<duration>(?:(?:at least|more than|less than|up to) )?\d{1,2}(?:-\d{1,2})?) years of experience"
+    r"(?:\. required skills: (?P<skills>[a-z ,]{1,180}?))?\.?", re.I | re.ASCII
+)
+_BRIEF_CASE = {key.lower(): key for key in (*_PLACES, *_ROLES, *_SKILLS)}
+
+
+def canonical_brief(query, title):
+    """Return one lossless scoring brief for a narrow, fully recognized grammar.
+
+    Retrieval normalization alone is lossy (e.g. it removes age and fluency).
+    Never share an assessment based only on inferred criteria or an embedding.
+    """
+    if not query or len(query) > 600 or (title and len(title) > 100):
+        return None
+    if re.search(r"العمر|عمره|بطلاقة", fold(query)):
+        return None
+    m = _BRIEF.fullmatch(retrieval_text(query.strip()))
+    if not m:
+        return None
+    role = _BRIEF_CASE.get(m["role"].lower())
+    place = _BRIEF_CASE.get(m["place"].lower())
+    if role not in _ROLES or place not in _PLACES:
+        return None
+    given = _roles(fold((title or "").strip())).lower()
+    if given not in ("", "position", role.lower(), f"{role} in {place}".lower()):
+        return None
+    skills = []
+    if m["skills"]:
+        for raw in re.split(r", *| and ", m["skills"].lower()):
+            skill = _BRIEF_CASE.get(raw)
+            if skill not in _SKILLS:
+                return None
+            skills.append(skill)
+    role = role[0].upper() + role[1:]
+    brief = f"{role} in {place} with {m['duration'].lower()} years of experience."
+    if skills:
+        brief += " Required skills: " + " and ".join(skills) + "."
+    return brief, role
 
 
 def location(value):

@@ -29,6 +29,7 @@
     function mount(root) {
         let disposed = false, sequence = 0, pages = [], selectedPage = null, selectedOffset = 0, noticeTimer = null;
         const isSuperAdmin = window.currentUser?.user_type === 'super_admin';
+        let arabicReview = false;
         let selectedCompanyId = window.currentUser?.company?.company_id || window.currentUser?.company?.id || '';
         root.classList.add('recruiter-workspace', 'job-applications-view');
         root.innerHTML = '<header class="workspace-header"><div><h2>Job Applications</h2><p class="workspace-muted">Create a role page and review applications in one place.</p></div><button type="button" data-create class="workspace-button is-primary"><i class="fas fa-plus" aria-hidden="true"></i>Create job page</button></header><div data-notice role="status" aria-live="polite"></div><div data-content class="workspace-table-region"></div>';
@@ -161,6 +162,7 @@
         function pageForm(page = null) {
             const editing = !!page;
             const settings = page?.application_settings || {};
+            const arabic = settings.arabic || {};
             const banner = settings.banner || {};
             const pay = settings.pay || {};
             const fields = settings.fields || {};
@@ -170,6 +172,9 @@
                 '<form><div class="workspace-dialog-body job-page-form"><label>Job title<input name="title" minlength="2" maxlength="180" required value="' + esc(page?.title || '') + '"></label>' +
                 '<div class="job-page-form-grid"><label>Location<input name="location" maxlength="180" placeholder="e.g. Abu Dhabi" value="' + esc(page?.location || '') + '"></label><label>Employment type<input name="employment_type" list="employment-type-options" maxlength="80" value="' + esc(page?.employment_type || 'Full-time') + '"><datalist id="employment-type-options"><option>Full-time</option><option>Part-time</option><option>Contract</option><option>Temporary</option><option>Internship</option><option>Freelance</option><option>Fixed-term</option></datalist></label></div>' +
                 '<label>Role description<textarea name="description" rows="8" minlength="20" maxlength="12000" required placeholder="Describe the role, responsibilities and essential qualifications.">' + esc(page?.description || '') + '</textarea></label>' +
+                '<section class="job-page-settings"><label class="job-page-check"><input type="checkbox" name="use_arabic"' + (settings.arabic ? ' checked' : '') + '> Add an Arabic version</label>' +
+                '<div data-arabic-copy><label>Arabic title<input name="ar_title" lang="ar" dir="rtl" minlength="2" maxlength="180" required value="' + esc(arabic.title || '') + '"></label>' +
+                '<label>Arabic description<textarea name="ar_description" lang="ar" dir="rtl" rows="5" minlength="20" maxlength="12000" required>' + esc(arabic.description || '') + '</textarea></label></div></section>' +
                 '<section class="job-page-settings"><h4>Job details candidates will see</h4><div class="job-page-form-grid"><label>Work arrangement<select name="work_arrangement"><option value="unspecified">Not specified</option><option value="onsite">On-site</option><option value="hybrid">Hybrid</option><option value="remote">Remote</option></select></label>' +
                 '<label>Resume requirement<select name="resume_policy"><option value="either">Upload a CV or provide a link</option><option value="upload">CV upload required</option><option value="link">Resume link required</option></select></label></div>' +
                 '<label class="job-page-check"><input name="show_pay" type="checkbox" ' + (pay.show ? 'checked' : '') + '> Show compensation on the job page</label><div data-pay-fields class="job-page-form-grid"><label>Minimum pay<input name="pay_minimum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.minimum || '') + '"></label><label>Maximum pay<input name="pay_maximum" type="number" min="0" max="999999999.99" step="0.01" value="' + esc(pay.maximum || '') + '"></label><label>Currency<input name="pay_currency" list="pay-currency-options" placeholder="AED" maxlength="3" pattern="[A-Za-z]{3}" value="' + esc(pay.currency || 'AED') + '" required><datalist id="pay-currency-options"><option>AED</option><option>SAR</option><option>QAR</option><option>KWD</option><option>BHD</option><option>OMR</option><option>USD</option><option>INR</option><option>GBP</option><option>EUR</option></datalist></label><label>Pay period<select name="pay_period"><option value="hour">Per hour</option><option value="day">Per day</option><option value="month">Per month</option><option value="year">Per year</option></select></label></div>' +
@@ -182,6 +187,7 @@
                     '<label>Gulf screening questions<select data-gulf-question><option value="">Add bilingual question</option></select></label>' +
                     '<p class="workspace-muted">Candidates can switch between English and Arabic. Edited questions appear exactly as written.</p><div data-question-list class="job-question-list"></div>' +
                 '<div class="job-question-footer"><button type="button" data-add-question class="workspace-button"><i class="fas fa-plus" aria-hidden="true"></i>Add question</button><span data-question-count class="workspace-muted" aria-live="polite">0 of 6</span></div></section>' +
+                '<label data-arabic-review class="job-page-check"><input name="ar_reviewed" type="checkbox" required> I reviewed both versions, including pay, job terms and questions.</label>' +
                 '<p class="workspace-muted">Applicants provide their contact details and CV. Applications are not automatically scored.</p><p data-error role="alert" class="workspace-inline-error hidden"></p></div>' +
                 '<footer><button type="button" data-close class="workspace-button">Cancel</button><button type="submit" class="workspace-button is-primary"><i class="fas fa-check" aria-hidden="true"></i>' + (editing ? 'Save changes' : 'Save draft') + '</button></footer></form></section>';
             document.body.append(modal);
@@ -204,6 +210,23 @@
             const addQuestion = modal.querySelector('[data-add-question]');
             const questionCount = modal.querySelector('[data-question-count]');
             let questionValues = Array.isArray(page?.custom_questions) ? page.custom_questions.slice() : [];
+            const translations = new Map(Object.entries(arabic.questions || {}));
+            const sourceKey = value => value.trim().replace(/\s+/g, ' ');
+            function refreshArabic() {
+                const enabled = form.elements.use_arabic.checked;
+                modal.querySelector('[data-arabic-copy]').hidden = !enabled;
+                modal.querySelector('[data-arabic-review]').style.display = enabled ? '' : 'none';
+                for (const key of ['ar_title', 'ar_description', 'ar_reviewed']) form.elements[key].disabled = !enabled;
+                form.elements.ar_reviewed.checked = false;
+            }
+            refreshArabic();
+            form.elements.use_arabic.addEventListener('change', () => {
+                refreshArabic();
+                renderQuestionFields();
+            });
+            form.addEventListener('input', event => {
+                if (event.target !== form.elements.ar_reviewed) form.elements.ar_reviewed.checked = false;
+            });
             const gulfPicker = modal.querySelector('[data-gulf-question]');
             const topics = ['Availability & notice', 'Relocation', 'Work permit support', 'Expected salary'];
             gulfQuestions.forEach((_, index) => gulfPicker.add(new Option(topics[index], String(index))));
@@ -225,7 +248,24 @@
             form.elements.description.addEventListener('input', () => form.elements.description.setCustomValidity(''));
 
             function renderQuestionFields(focusIndex = null) {
+                form.elements.ar_reviewed.checked = false;
                 questionList.innerHTML = questionValues.map((question, index) => '<div class="job-question-row"><label for="job-question-' + index + '"><span>Question ' + (index + 1) + '</span><textarea dir="auto" id="job-question-' + index + '" rows="2" maxlength="180" required data-question-index="' + index + '">' + esc(question) + '</textarea><span class="job-question-length" data-question-length="' + index + '">' + esc(String(question).length) + '/180</span></label><button type="button" data-remove-question="' + index + '" class="workspace-icon-button is-danger" aria-label="Remove question ' + (index + 1) + '" title="Remove question"><i class="fas fa-trash" aria-hidden="true"></i></button></div>').join('');
+                if (form.elements.use_arabic.checked) {
+                    questionList.querySelectorAll('[data-question-index]').forEach((input, index) => {
+                        const label = document.createElement('label');
+                        label.textContent = 'Arabic question ' + (index + 1) + ' (optional)';
+                        const translated = document.createElement('textarea');
+                        translated.lang = 'ar'; translated.dir = 'rtl'; translated.maxLength = 180; translated.rows = 2;
+                        translated.dataset.arQuestion = String(index);
+                        const sync = () => { translated.value = translations.get(sourceKey(input.value)) || ''; };
+                        sync();
+                        input.addEventListener('input', sync);
+                        translated.addEventListener('input', () => translations.set(sourceKey(input.value), translated.value));
+                        label.append(translated);
+                        label.style.gridColumn = '1';
+                        input.closest('.job-question-row').append(label);
+                    });
+                }
                 questionCount.textContent = questionValues.length + ' of 6';
                 addQuestion.disabled = questionValues.length >= 6;
                 refreshGulfPicker();
@@ -437,6 +477,13 @@
                         experience:form.elements.field_experience.checked,linkedin:form.elements.field_linkedin.checked,
                         portfolio:form.elements.field_portfolio.checked}
                 };
+                if (form.elements.use_arabic.checked) {
+                    applicationSettings.arabic = {
+                        title: form.elements.ar_title.value, description: form.elements.ar_description.value,
+                        reviewed: form.elements.ar_reviewed.checked,
+                        questions: Object.fromEntries(questions.filter(q => translations.get(q)?.trim()).map(q => [q, translations.get(q).trim()]))
+                    };
+                }
                 const payload = {title:form.elements.title.value, location:form.elements.location.value,
                     employment_type:form.elements.employment_type.value, description:form.elements.description.value,
                     custom_questions:questions, application_settings:applicationSettings,
@@ -486,7 +533,8 @@
             if (!page?.public_url || page.status !== 'published') return;
             const link = location.origin + page.public_url;
             const role = [page.title, page.location].filter(Boolean).join(' | ').replace(/\s+/g, ' ');
-            const text = bilingual ? [role, '', 'Apply in English:', link + '?lang=en', '', 'للتقديم بالعربية:', link + '?lang=ar'].join('\n') : link;
+            const arTitle = page.application_settings?.arabic?.title;
+            const text = bilingual ? [role, '', 'Apply in English:', link + '?lang=en', '', ...(arTitle ? [arTitle] : []), 'للتقديم بالعربية:', link + '?lang=ar'].join('\n') : link;
             let copied = false;
             try { await navigator.clipboard.writeText(text); copied = true; }
             catch (_) {
@@ -551,6 +599,54 @@
                 footer.querySelector('[data-next]').onclick = () => loadApplications(page, offset + applications.length);
                 content.append(footer);
             }
+            const heading = content.querySelector('.job-applications-heading');
+            heading.style.flexWrap = 'wrap';
+            if (isSuperAdmin || window.currentUser?.user_type === 'tenant_admin') {
+                const onboarding = document.createElement('a');
+                onboarding.className = 'workspace-button';
+                onboarding.href = pageAddress('/api/job-application-pages/' + Number(page.id) + '/applications.csv?onboarding=true');
+                onboarding.textContent = 'Hires CSV';
+                heading.append(onboarding);
+            }
+            const toggle = document.createElement('button');
+            toggle.className = 'workspace-button';
+            toggle.type = 'button';
+            toggle.dataset.reviewLanguage = 'true';
+            heading.append(toggle);
+            const labels = {
+                'Job pages':'صفحات الوظائف', 'Export CSV':'تصدير CSV', 'Hires CSV':'المعيّنون CSV',
+                Candidate:'المرشح', Experience:'الخبرة', CV:'السيرة الذاتية', Interview:'المقابلة',
+                Status:'الحالة', Received:'مستلم', Actions:'الإجراءات', Reviewing:'قيد المراجعة',
+                Shortlisted:'القائمة المختصرة', Rejected:'مرفوض', Hired:'تم التعيين', Withdrawn:'منسحب',
+                'Application answers':'إجابات الطلب', 'Uploaded and searchable':'تم الرفع والفهرسة',
+                'Uploaded; not searchable':'غير مفهرس', 'No resume provided':'لا توجد سيرة ذاتية',
+                'External resume link · file not uploaded':'رابط خارجي للسيرة الذاتية',
+                'Not scheduled':'غير مجدولة', 'Not provided':'غير متاح', scheduled:'مجدولة',
+                completed:'مكتملة', cancelled:'ملغاة', 'Open resume link':'فتح السيرة الذاتية', Portfolio:'معرض الأعمال'
+            };
+            // Update UI copy only. Do not replace live status controls or translate candidate text.
+            const nodes = [];
+            content.querySelectorAll('.job-applications-heading .workspace-button,th,select option,summary,td[data-label="CV"] .workspace-muted,td[data-label="Interview"] span,td[data-label="Experience"],td[data-label="Candidate"] a[target]').forEach(element => {
+                const node = element.lastChild;
+                const original = node?.nodeValue;
+                if (original && Object.hasOwn(labels, original)) nodes.push([node, original, labels[original]]);
+                else if (original && /^\d+(?:\.\d+)? years$/.test(original)) nodes.push([node, original, original.replace(' years',' سنة')]);
+            });
+            const columns = [...content.querySelectorAll('td[data-label]')].map(td => [td,td.dataset.label]);
+            function reviewLanguage() {
+                toggle.textContent = arabicReview ? 'English' : 'العربية';
+                toggle.lang = arabicReview ? 'en' : 'ar';
+                for (const element of content.children) {
+                    element.dir = arabicReview ? 'rtl' : 'ltr';
+                    element.lang = arabicReview ? 'ar' : 'en';
+                }
+                heading.querySelector('h3').textContent = arabicReview && page.application_settings?.arabic?.title || page.title;
+                heading.querySelector('p').textContent = Number(total).toLocaleString() + (arabicReview ? ' طلبات' : ' applications');
+                nodes.forEach(([node, en, ar]) => { node.nodeValue = arabicReview ? ar : en; });
+                columns.forEach(([td,en]) => { td.dataset.label = arabicReview ? labels[en] || en : en; });
+            }
+            toggle.onclick = () => { arabicReview = !arabicReview; reviewLanguage(); };
+            reviewLanguage();
             content.querySelector('[data-back]').onclick = loadPages;
             content.querySelectorAll('[data-email-applicant]').forEach(button => button.addEventListener('click', () => {
                 const row = applications.find(item => Number(item.id) === Number(button.dataset.emailApplicant));
@@ -572,7 +668,7 @@
                         {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({status:select.value,version:Number(select.dataset.version)})});
                     select.dataset.version = data.application.version;
                     [...select.options].forEach(option => option.defaultSelected = option.value === select.value);
-                    notify('Application status updated.');
+                    notify(arabicReview ? 'تم تحديث حالة الطلب.' : 'Application status updated.');
                 } catch (error) { select.value = previous; notify(error.message, 'error'); }
                 finally { select.disabled = false; }
             }));
@@ -663,7 +759,10 @@
         const pay = settings.pay || {};
         const payBox = root.querySelector('[data-pay]');
         listeners.push(() => {
-            document.title = (previewMode ? t('Preview: ', 'معاينة: ') : '') + page.title + ' | Efforts Solutions';
+            const title = t(page.title, settings.arabic?.title || page.title);
+            root.querySelector('[data-title]').textContent = title;
+            root.querySelector('[data-description]').textContent = t(page.description, settings.arabic?.description || page.description);
+            document.title = (previewMode ? t('Preview: ', 'معاينة: ') : '') + title + ' | Efforts Solutions';
             const arrangement = {onsite:t('On-site','حضوري'), hybrid:t('Hybrid','هجين'), remote:t('Remote','عن بُعد')};
             root.querySelector('[data-meta]').textContent = [page.location, t(page.employment_type,
                 employment.get(page.employment_type) || page.employment_type), arrangement[settings.work_arrangement]].filter(Boolean).join(' · ');
@@ -763,7 +862,9 @@
                 const label = document.createElement('label'); label.htmlFor = 'application-question-' + index; label.dir = 'auto';
                 const preset = gulfQuestions.find(pair => pair[0] === question);
                 language.listeners.push(() => {
-                    label.textContent = (preset ? t(...preset) : question) + t(' (optional)', ' (اختياري)');
+                    const translated = settings.arabic?.questions;
+                    const localized = translated && Object.hasOwn(translated, question) ? translated[question] : preset?.[1];
+                    label.textContent = t(question, localized || question) + t(' (optional)', ' (اختياري)');
                 });
                 const input = document.createElement('input'); input.id = label.htmlFor; input.dataset.question = String(index); input.maxLength = 1000; input.autocomplete = 'off';
                 wrapper.append(label, input); questionHost.append(wrapper);
@@ -809,6 +910,7 @@
                 });
                 formData.set('answers', JSON.stringify(candidateAnswers));
                 if (Number.isSafeInteger(page.version) && page.version > 0) formData.set('page_version', String(page.version));
+                formData.set('application_language', t('en', 'ar'));
                 try {
                     await request('/api/public/application-pages/' + encodeURIComponent(token) + '/applications',
                         {method:'POST', body:formData, credentials:'omit'});

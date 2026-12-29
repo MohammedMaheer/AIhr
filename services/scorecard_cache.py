@@ -1,7 +1,22 @@
 """Versioned scorecard identity; no reuse across changed inputs or documents."""
+import asyncio
 import hashlib
 import json
 import os
+from weakref import WeakValueDictionary
+
+
+_active = WeakValueDictionary()
+
+
+def assessment_lock(company_id, bucket, document, brief):
+    """Let overlapping tasks check persistent storage after the first writer.
+
+    No CV content is held here. Each task still checks its own version, scope,
+    signature and lease; a cancelled or failed leader does not poison a waiter.
+    """
+    key = (asyncio.get_running_loop(), company_id, bucket, document, brief)
+    return _active.setdefault(key, asyncio.Lock())
 
 
 def signature(query, job_title, bucket, file_path, version, prompt, *,

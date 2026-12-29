@@ -20,6 +20,15 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   await dialog.locator('[name="show_pay"]').check();
   await dialog.locator('[name="pay_minimum"]').fill('10000');
   await dialog.locator('[name="pay_currency"]').fill('SAR');
+  if (width===390) {
+    await dialog.locator('[name=use_arabic]').check();
+    await dialog.locator('[name=ar_title]').fill('مصمم واجهات');
+    await dialog.locator('[name=ar_description]').fill('تصميم واجهات سهلة الاستخدام بالتعاون مع فريق المنتج.');
+    await dialog.locator('[data-ar-question="0"]').fill('صف مشروع تصميم عملت عليه.');
+    assert.equal(await dialog.locator('form').evaluate(f=>f.checkValidity()),false);
+    await dialog.locator('[name=ar_reviewed]').check();
+    assert(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth));
+  }
   const saved=page.waitForResponse(r=>r.url().endsWith('/api/job-application-pages')&&r.request().method()==='POST');
   await dialog.locator('[type="submit"]').click();const savedResponse=await saved;
   assert.equal(savedResponse.status(),200,await savedResponse.text());
@@ -34,9 +43,10 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   assert.equal(await publicPage.locator('html').getAttribute('dir'),'rtl');
   assert.match(await publicPage.locator('[data-pay]').textContent(),/SAR.*شهري/);
   assert.match(await publicPage.locator('label[for="application-question-1"]').textContent(),/فترة الإشعار/);
-  assert.match(await publicPage.locator('label[for="application-question-0"]').textContent(),/Describe a relevant/);
+  assert.match(await publicPage.locator('label[for="application-question-0"]').textContent(),width===390?/صف مشروع/:/Describe a relevant/);
   assert(await publicPage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  assert.equal(await publicPage.locator('[data-title]').textContent(),title);
+  assert.equal(await publicPage.locator('[data-title]').textContent(),width===390?'مصمم واجهات':title);
+  if(width===390) assert.match(await publicPage.locator('[data-description]').textContent(),/تصميم واجهات/);
   await publicPage.locator('[name="candidate_name"]').fill('Fictional Browser Applicant '+width);
   await publicPage.locator('[name="email"]').fill('browser-'+width+'@example.invalid');
   await publicPage.locator('[data-question="0"]').fill('Delivered an accessible internal design system.');
@@ -46,6 +56,7 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   await publicPage.locator('[name="consent"]').check();
   await publicPage.locator('#application-language').click();
   assert.equal(await publicPage.locator('html').getAttribute('dir'),'ltr');
+  assert.equal(await publicPage.locator('[data-title]').textContent(),title);
   assert.equal(await publicPage.locator('[data-question="1"]').inputValue(),'بعد أسبوعين');
   assert.equal(await publicPage.locator('[name="file"]').evaluate(input=>input.files.length),1);
   assert(await publicPage.locator('[name="consent"]').isChecked());
@@ -59,6 +70,9 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
   await page.locator('[data-applicants="'+job.id+'"]').click();
   await page.locator('[data-application-status]').waitFor();
   assert((await page.locator('[data-content]').textContent()).includes('Uploaded and searchable'));
+  await page.locator('[data-review-language]').click();
+  assert.equal(await page.locator('.job-candidates-table').getAttribute('dir'),'rtl');
+  assert.equal(await page.locator('.job-candidates-table th').first().textContent(),'المرشح');
   await page.locator('[data-application-status]').selectOption('shortlisted');
   await page.waitForFunction(()=>!document.querySelector('[data-application-status]').disabled);
   const reviewed=await(await page.request.get(base+'/api/job-application-pages/'+job.id+'/applications')).json();

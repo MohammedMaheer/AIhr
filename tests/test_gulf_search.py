@@ -1,5 +1,9 @@
 """Cross-language strict criteria and isolated pgvector retrieval. No paid providers."""
+import asyncio
 import pytest
+import main
+from services.scorecard_cache import assessment_lock, signature
+from services.assessment_context import experience_status
 
 from search_criteria import parse_search_criteria, evaluate_criteria, _location_match
 from services import gulf_search
@@ -10,6 +14,42 @@ from test_folder_tag_e2e import flow, FOLDER, FOLDERS, BUCKET  # noqa: F401
 
 AR = "محاسب في الرياض بخبرة من ٣ إلى ٥ سنوات، يجيد العربية والإنجليزية. المهارات المطلوبة: إكسل وضريبة القيمة المضافة"
 EN = "Accountant in Riyadh with 3-5 years. Languages: Arabic and English. Required skills: Excel and VAT"
+
+
+def test_equivalent_scoring_and_scope():
+    en = "Network engineer in KSA with at least 2 years of experience. Required skills: CCNA."
+    ar = "مهندس شبكات في السعودية بخبرة لا تقل عن سنتين. المهارات المطلوبة: سي سي إن إيه."
+    brief = main._scoring_brief(ar, "مهندس شبكات")
+    assert brief == main._scoring_brief(en, "Network Engineer") == (en, "Network engineer")
+    assert main._scoring_brief(ar, "Position") == brief
+    assert not main._scoring_brief(ar, "Senior network engineer")
+    assert not main._scoring_brief(en + " GCC travel required.", "")
+    assert not main._scoring_brief(ar + " العمر ٣٠ سنة", "")
+    assert not main._scoring_brief(en.replace("CCNA", "CCNA or Cisco"), "")
+    for before, after in [("CCNA", "Cisco"), ("KSA", "UAE"), ("2 years", "3 years")]:
+        assert main._scoring_brief(en.replace(before, after), "") != brief
+    key = signature(*brief, "bucket", "cv", "v1", "prompt")
+    assert key != signature(*brief, "other", "cv", "v1", "prompt")
+    assert key != signature(*brief, "bucket", "cv", "v2", "prompt")
+
+
+def test_assessment_lock_serializes_only_same_worker_scope():
+    async def run():
+        args = (4, "bucket", "cv", ("description", "role"))
+        async with assessment_lock(*args):
+            assert assessment_lock(*args).locked()
+            assert not assessment_lock(5, *args[1:]).locked()
+            assert not assessment_lock(4, "bucket", "different", args[-1]).locked()
+        assert not assessment_lock(*args).locked()
+    asyncio.run(run())
+
+
+def test_conflicting_dates_are_flagged_not_silently_corrected():
+    assert experience_status("Analyst Sep 2025 - May 2025", None) == "date_conflict"
+    assert experience_status("Analyst Sep 2025 - Present", None) == "estimated"
+    assert experience_status("Analyst Sep 2024 - May 2025", 8) == "corroborated"
+
+
 CV = """محاسب
 الموقع الحالي: الرياض
 إجمالي الخبرة: ٤ سنوات

@@ -107,6 +107,17 @@ def employment_months(text: str, *, now: datetime | None = None) -> int | None:
     return history[0] if history else None
 
 
+def experience_status(text, months):
+    if months:
+        return "corroborated"
+    for m in _PERIOD.finditer(text or "", 0, 40000):
+        if m[2][-1].isdigit():
+            start, end = _month(m[1]), _month(m[2])
+            if start and end and start > end:
+                return "date_conflict"
+    return "estimated"
+
+
 # Match job families, not isolated skills anywhere in a CV. The same title
 # vocabulary is used for both languages, independent of the model response.
 _TITLES = {

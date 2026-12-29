@@ -14,6 +14,18 @@ from test_durable_search import queue_db
 from vps_local import storage_shim
 
 
+def test_reviewed_arabic_copy_requires_current_question_and_approval():
+    question = "How soon can you start?"
+    copy = dict(title="مصمم", description="تصميم تطبيقات سهلة الاستخدام لفريقنا.",
+                reviewed=True, questions={question: "متى يمكنك البدء؟"})
+    assert main._application_settings({"arabic": copy}, [question])["arabic"] == copy
+    for changed in [dict(reviewed=False), dict(description=""), dict(questions={"Other": "x"}),
+                    dict(questions={question: "x" * 181})]:
+        with pytest.raises(main.HTTPException) as error:
+            main._application_settings({"arabic": {**copy, **changed}}, [question])
+        assert error.value.status_code == 422
+
+
 @pytest.fixture
 def job_app_flow(queue_db, tmp_path, monkeypatch):
     db = queue_db
@@ -194,6 +206,16 @@ def test_published_page_submission_indexes_cv_and_tenant_manager_reviews(job_app
     assert csv_response.status_code == 200 and 'text/csv' in csv_response.headers['content-type']
     records = list(csv.DictReader(io.StringIO(csv_response.text)))
     assert records[0]['Email'] == 'candidate@example.invalid' and records[0]['Status'] == 'shortlisted'
+    export = f"/api/job-application-pages/{page['id']}/applications.csv?onboarding=true"
+    assert list(csv.DictReader(io.StringIO(flow.client.get(export).text))) == []
+    hired = flow.client.patch(f"/api/job-applications/{result['id']}/status",
+        json={'status':'hired','version':changed.json()['application']['version']})
+    assert hired.status_code == 200
+    assert list(csv.DictReader(io.StringIO(flow.client.get(export).text))) == [
+        {'Name': 'Fictional Candidate', 'Email': 'candidate@example.invalid', 'Role': page['title']}]
+    assert flow.client.get(export + '&company_id=2').status_code == 403
+    flow.actor['user']['user_type'] = 'tenant_user'
+    assert flow.client.get(export).status_code == 403
 
 
 def test_page_edit_publish_pause_close_and_audit_use_optimistic_versions(job_app_flow):

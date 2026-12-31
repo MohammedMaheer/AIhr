@@ -14,6 +14,18 @@ from test_durable_search import queue_db
 from vps_local import storage_shim
 
 
+def test_reviewed_arabic_copy_requires_current_question_and_approval():
+    question = "How soon can you start?"
+    copy = dict(title="مصمم", description="تصميم تطبيقات سهلة الاستخدام لفريقنا.",
+                reviewed=True, questions={question: "متى يمكنك البدء؟"})
+    assert main._application_settings({"arabic": copy}, [question])["arabic"] == copy
+    for changed in [dict(reviewed=False), dict(description=""), dict(questions={"Other": "x"}),
+                    dict(questions={question: "x" * 181})]:
+        with pytest.raises(main.HTTPException) as error:
+            main._application_settings({"arabic": {**copy, **changed}}, [question])
+        assert error.value.status_code == 422
+
+
 @pytest.fixture
 def job_app_flow(queue_db, tmp_path, monkeypatch):
     db = queue_db
@@ -49,6 +61,7 @@ def job_app_flow(queue_db, tmp_path, monkeypatch):
         cursor.execute(workflow_migration.read_text(encoding='utf-8'))
         screen_migration = Path(__file__).resolve().parents[1] / 'deploy/vps/migrations/20261111_job_application_screen.sql'
         cursor.execute(screen_migration.read_text(encoding='utf-8'))
+        cursor.execute(screen_migration.with_name('20261120_application_answer_questions.sql').read_text(encoding='utf-8'))
     monkeypatch.setattr(db, 'get_company_by_id', lambda company_id: ({
         'id': company_id, 'company_code': 'jobs-one' if company_id == 1 else 'jobs-two',
         'company_name': 'Fictional Hiring Co' if company_id == 1 else 'Other Company',
@@ -112,13 +125,191 @@ def submit_link(flow, url, **changes):
     return flow.client.post(url, data=data)
 
 
+def test_booking_pilot_one_slot_competing_links_and_expiry(job_app_flow, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from services import booking_pilot as pilot
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    flow = job_app_flow
+    assert flow.client.get('/interview-booking').status_code == 404
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute((Path(__file__).resolve().parents[1] / 'deploy/vps/migrations/20261229_booking_pilot.sql').read_text())
+    monkeypatch.setenv('SMARTHR_BOOKING_PILOT', '1')
+    assert flow.client.get('/interview-booking').status_code == 200
+    monkeypatch.setattr(pilot, '_account', lambda *args: ('mailbox', 'token'))
+    mail = MagicMock(return_value={'success': True})
+    monkeypatch.setattr(pilot, '_send_via_graph', mail)
+    monkeypatch.setattr(pilot, '_new_code', lambda: '012345')
+    meeting = MagicMock(return_value={'success': True, 'join_url':'https://example.invalid/test', 'event_id':'event'})
+    monkeypatch.setattr(pilot.calendar_service, '_create_teams_meeting', meeting)
+    slot = (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=7,minute=0,second=0,microsecond=0)
+    available = [slot]
+    monkeypatch.setattr(pilot, 'free_slots', lambda *args: available)
+    page = publish(flow)
+    for i in range(3):
+        assert submit_link(flow, "/api/public/application-pages/"+page["public_url"].split("/")[-1]+"/applications",
+                           email=f"person{i}@example.invalid").status_code == 200
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE job_applications SET status='shortlisted' RETURNING id")
+        ids = [row['id'] for row in cur.fetchall()]
+    assert len(ids) == 3
+    def link(idx):
+        result = flow.client.post(f"/api/job-applications/{ids[idx]}/booking-link?zone=Asia%2FRiyadh")
+        assert result.status_code == 200, result.text
+        return result.json()['path'].split('#')[1]
+    endpoint = '/api/public/interview-booking'
+    def send(key):
+        return flow.client.post(endpoint, json={'action':'send_code', 'token':key, 'email':'other@example.invalid'})
+    def verified(key):
+        return {'token':key, 'code':'012345'}
+    old = link(0)
+    keys = [link(i) for i in range(3)]
+    assert flow.client.post(endpoint, json={'token': old}).status_code == 410
+    assert flow.client.post(endpoint, json={'token':keys[0]}).status_code == 403
+    assert flow.client.post(endpoint, json={**verified(keys[0]), 'slot':slot.isoformat()}).status_code == 403
+    for key in keys:
+        assert send(key).json() == {'sent':True}
+        assert send(key).status_code == 429
+    assert {call.args[2] for call in mail.call_args_list} == {f'person{i}@example.invalid' for i in range(3)}
+    assert mail.call_count == 3 and '012345' in mail.call_args.args[-1]
+    for _ in range(5):
+        assert flow.client.post(endpoint, json={'token':keys[2],'code':'999999'}).status_code == 403
+    assert flow.client.post(endpoint, json=verified(keys[2])).status_code == 403
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE interview_booking_links SET attempts=0,code_sent_at=now()-interval '11 minutes' WHERE application_id=%s", (ids[2],))
+    assert flow.client.post(endpoint, json=verified(keys[2])).status_code == 403
+    assert flow.client.post(endpoint, json=verified(keys[0])).json()['slots'] == [slot.isoformat()]
+    available.clear()
+    assert flow.client.post(endpoint, json={**verified(keys[0]), 'slot':slot.isoformat()}).status_code == 409
+    available.append(slot)
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE interview_booking_links SET expires_at=now() WHERE application_id=%s", (ids[2],))
+    assert flow.client.post(endpoint, json={'token':keys[2]}).status_code == 410
+    def reserve(key):
+        try:
+            return pilot.availability(flow.db,key,slot.isoformat(),code='012345')['booked']
+        except main.HTTPException as exc:
+            assert exc.status_code in (409,410)
+            return False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = list(pool.map(reserve, keys[:2]))
+    assert sum(winners) == 1
+    assert not reserve(keys[winners.index(True)])
+    meeting.assert_called_once()
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute('SELECT job_application_id, time_zone FROM scheduled_interviews')
+        assert [tuple(row.values()) for row in cur.fetchall()] == [(ids[winners.index(True)], 'Asia/Riyadh')]
+    uncertain = keys[winners.index(False)]
+    next_slot = slot+timedelta(hours=1)
+    available.append(next_slot)
+    meeting.return_value = {'success':False, 'calendar_event_maybe_created':True}
+    payload = {**verified(uncertain), 'slot':next_slot.isoformat()}
+    assert flow.client.post(endpoint,json=payload).status_code==503
+    assert flow.client.post(endpoint,json=payload).status_code==410
+    assert meeting.call_count==2
+    # A completed booking follows calendar changes. Never release an unknown write.
+    winner = winners.index(True)
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE scheduled_interviews SET status='cancelled' WHERE job_application_id=%s", (ids[winner],))
+    assert flow.client.post(endpoint, json={'token':keys[winner]}).status_code == 410
+    replacement = link(winner)
+    assert flow.client.post(endpoint,json=verified(replacement)).status_code == 403
+    assert send(replacement).status_code == 200
+    assert flow.client.post(endpoint,json=verified(replacement)).json()['slots'] == [slot.isoformat()]
+    flow.actor['user']['company']['company_id'] = 2
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code in (403,409)
+    flow.actor['user']['company']['company_id'] = 1
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE users SET user_type='tenant_user' WHERE id=7")
+    assert flow.client.post(endpoint,json=verified(replacement)).status_code == 410
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 403
+    with flow.db.get_cursor() as (cur, _):
+        cur.execute("UPDATE users SET user_type='tenant_admin' WHERE id=7")
+        cur.execute("UPDATE job_applications SET status='rejected' WHERE id=%s", (ids[winner],))
+    assert send(replacement).status_code == 410
+    assert flow.client.post(endpoint,json={**verified(replacement),'slot':slot.isoformat()}).status_code == 410
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    assert meeting.call_count == 2 and mail.call_count == 4
+    assert flow.client.post(f"/api/job-applications/{ids[1-winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 409
+    flow.actor['user']['user_type'] = 'tenant_user'
+    assert flow.client.post(f"/api/job-applications/{ids[winner]}/booking-link?zone=Asia%2FRiyadh").status_code == 403
+
+
+def test_booking_availability_respects_local_weekend_and_buffer(monkeypatch):
+    from datetime import datetime, timezone
+    from services import booking_pilot as pilot
+    from unittest.mock import MagicMock
+    response = MagicMock()
+    response.json.return_value = {'value': [{
+        'start':{'dateTime':'2026-12-27T06:40:00', 'timeZone':'UTC'},
+        'end':{'dateTime':'2026-12-27T07:00:00', 'timeZone':'UTC'}}]}
+    monkeypatch.setattr(pilot.requests,'get',lambda *a,**k:response)
+    now = datetime(2026,12,26,10,tzinfo=timezone.utc)
+    ksa = pilot.free_slots('fake','Asia/Riyadh',now)
+    uae = pilot.free_slots('fake','Asia/Dubai',now)
+    assert len(ksa)==38 and ksa[0].hour==8
+    assert len(uae)==40 and uae[0].hour==5
+    assert all(s.weekday() not in (4,5) for s in ksa)
+    assert all(s.weekday() not in (5,6) for s in uae)
+    response.json.return_value['@odata.nextLink']='more'
+    with pytest.raises(main.HTTPException) as error:
+        pilot.free_slots('fake','Asia/Dubai',now)
+    assert error.value.status_code==503
+
+
+def test_application_edit_rejects_a_stale_form_and_preserves_recorded_questions(job_app_flow):
+    flow = job_app_flow
+    page = publish(flow)
+    url = '/api/public/application-pages/' + page['public_url'].rsplit('/', 1)[1] + '/applications'
+    first = submit_link(flow, url, page_version=str(page['version']))
+    assert first.status_code == 200
+    changed = flow.client.put(f"/api/job-application-pages/{page['id']}", json=page_payload(
+        version=page['version'], custom_questions=['What is your preferred work arrangement?']))
+    assert changed.status_code == 200, changed.text
+    second_email = {'email':'new-applicant@example.invalid'}
+    stale = submit_link(flow, url, page_version=str(page['version']), **second_email)
+    assert stale.status_code == 409 and 'reload' in stale.json()['detail']
+    fresh = submit_link(flow, url, page_version=str(changed.json()['page']['version']),
+                        answers=json.dumps({'0':'Hybrid'}), **second_email)
+    assert fresh.status_code == 200, fresh.text
+    results = flow.client.get(f"/api/job-application-pages/{page['id']}/applications").json()['applications']
+    assert {row['answers']['0']:row['answer_questions']['0'] for row in results} == {
+        'Thirty days':'What is your notice period?', 'Hybrid':'What is your preferred work arrangement?'}
+
+
+@pytest.mark.parametrize(('change','status'), [('edit',409),('pause',404),('deactivate',404)])
+def test_application_rechecks_acceptance_after_async_file_validation(job_app_flow, monkeypatch, change, status):
+    flow = job_app_flow
+    page = publish(flow)
+
+    async def change_during_upload(*_args):
+        with flow.db.get_cursor() as (cursor, _):
+            if change == 'edit':
+                cursor.execute('UPDATE job_application_pages SET version=version+1 WHERE id=%s', (page['id'],))
+            elif change == 'pause':
+                cursor.execute("UPDATE job_application_pages SET status='paused' WHERE id=%s", (page['id'],))
+            else:
+                cursor.execute('UPDATE tenant_companies SET is_active=FALSE WHERE id=1')
+
+    monkeypatch.setattr(main, '_check_resume_upload_limit', change_during_upload)
+    response = submit(flow, '/api/public/application-pages/' + page['public_url'].rsplit('/',1)[1] + '/applications',
+                      page_version=str(page['version']))
+    assert response.status_code == status, response.text
+    flow.upload.assert_not_awaited()
+    with flow.db.get_cursor() as (cursor, _):
+        cursor.execute('SELECT COUNT(*) AS count FROM job_applications')
+        assert cursor.fetchone()['count'] == 0
+
+
 def test_published_page_submission_indexes_cv_and_tenant_manager_reviews(job_app_flow):
     flow = job_app_flow
     page = publish(flow)
     token = page['public_url'].rsplit('/', 1)[1]
     public = flow.client.get('/api/public/application-pages/' + token)
     assert public.status_code == 200
-    assert set(public.json()['page']) == {'title','description','location','employment_type','custom_questions','application_settings','company_name'}
+    assert set(public.json()['page']) == {'title','description','location','employment_type','custom_questions','application_settings','company_name','version'}
+    assert public.json()['page']['version'] == page['version']
     assert public.json()['page']['application_settings']['resume_policy'] == 'either'
     response = submit(flow, '/api/public/application-pages/' + token + '/applications',
                       resume_url='https://files.example.com/candidate-cv.pdf')
@@ -135,6 +326,7 @@ def test_published_page_submission_indexes_cv_and_tenant_manager_reviews(job_app
     result = listed.json()['applications'][0]
     assert result['candidate_name'] == 'Fictional Candidate' and result['normalized_email'] == 'candidate@example.invalid'
     assert result['answers'] == {'0':'Thirty days'} and result['vector_indexed'] is True
+    assert result['answer_questions'] == {'0':'What is your notice period?'}
     assert result['resume_upload_id'] and result['file_name'] == 'candidate.pdf'
     assert result['resume_url'] == 'https://files.example.com/candidate-cv.pdf' and result['portfolio_url'] == ''
     blob_key = Path(flow.storage / 'jobs-one-bucket' / arguments['blob_name'])
@@ -147,6 +339,16 @@ def test_published_page_submission_indexes_cv_and_tenant_manager_reviews(job_app
     assert csv_response.status_code == 200 and 'text/csv' in csv_response.headers['content-type']
     records = list(csv.DictReader(io.StringIO(csv_response.text)))
     assert records[0]['Email'] == 'candidate@example.invalid' and records[0]['Status'] == 'shortlisted'
+    export = f"/api/job-application-pages/{page['id']}/applications.csv?onboarding=true"
+    assert list(csv.DictReader(io.StringIO(flow.client.get(export).text))) == []
+    hired = flow.client.patch(f"/api/job-applications/{result['id']}/status",
+        json={'status':'hired','version':changed.json()['application']['version']})
+    assert hired.status_code == 200
+    assert list(csv.DictReader(io.StringIO(flow.client.get(export).text))) == [
+        {'Name': 'Fictional Candidate', 'Email': 'candidate@example.invalid', 'Role': page['title']}]
+    assert flow.client.get(export + '&company_id=2').status_code == 403
+    flow.actor['user']['user_type'] = 'tenant_user'
+    assert flow.client.get(export).status_code == 403
 
 
 def test_page_edit_publish_pause_close_and_audit_use_optimistic_versions(job_app_flow):

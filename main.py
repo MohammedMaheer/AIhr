@@ -104,6 +104,8 @@ from google.protobuf import timestamp_pb2
 from search_criteria import parse_search_criteria, apply_criteria_to_results
 from services.llm_cache import PreparationCache
 from services.search_reuse import SearchReuse
+from services.assessment_context import assessment_prompt, assessment_experience, experience_label, experience_status, ground_experience
+from services.gulf_search import canonical_brief
 from services.document_validation import validate_docx_archive
 from services.resume_folders import normalize_folders, source_in_folders
 from services.resume_filters import normalize_filters
@@ -452,7 +454,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'self'; "
-                "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; "
+                "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
                 "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com https://cdn.jsdelivr.net; "
                 "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; "
                 "img-src 'self' data: https: blob:; "
@@ -627,6 +629,7 @@ def _compute_asset_versions() -> dict[str, str]:
                       ("job_applications_js", "static/js/job-applications.js"),
                       ("notifications_js", "static/js/notifications.js"),
                       ("outreach_js", "static/js/recruiter-outreach.js"),
+                      ("similar_candidates_js", "static/js/similar-candidates.js"),
                       ("interview_manager_js", "static/js/interview-manager.js"),
                       ("components_css", "static/css/components.css"),
                       ("candidate_state_js", "static/js/candidate-state.js"),
@@ -707,6 +710,7 @@ _jd_preparation_cache = PreparationCache(
     max_entries=int(os.getenv("JD_PREPARATION_CACHE_MAX_ENTRIES", "128")),
     ttl_seconds=float(os.getenv("JD_PREPARATION_CACHE_TTL_SECONDS", "900")),
 )
+_durable_jd_preparation = None
 _search_reuse = SearchReuse()
 
 
@@ -725,12 +729,20 @@ def _prepare_search_input(operation: str, query: str, user: dict,
     }
     compute = functions[operation]
     expected_field = "all_keywords" if operation == "keywords" else "optimized_query"
+    def cacheable(value):
+        return (isinstance(value, dict) and value.get('success') is True and not value.get('fallback_used')
+                and not value.get('fallback') and bool(value.get(expected_field)))
+
+    def prepare():
+        calculate = lambda: compute(query, token_tracker)
+        durable = _durable_jd_preparation
+        if durable is None:
+            return calculate()
+        prompt = KEYWORD_EXTRACTION_PROMPT if operation == 'keywords' else KEYWORD_PROMPT
+        return durable.get_or_compute(durable.identity(operation, query, user, prompt), calculate, cacheable)
+
     return _jd_preparation_cache.get_or_compute(
-        PreparationCache.key(operation, query, user),
-        lambda: compute(query, token_tracker),
-        lambda value: (isinstance(value, dict) and value.get("success") is True
-                       and not value.get("fallback_used") and bool(value.get(expected_field))),
-    )
+        PreparationCache.key(operation, query, user, company_preparation=True), prepare, cacheable)
 
 
 class ProgressTracker:
@@ -2420,7 +2432,7 @@ def get_mime_type_for_datastore(file_path: str) -> str:
     return mime_type
 
 def upload_to_vector_datastore(file_path: str, company_id: int = None, company_code: str = None,
-                               user_id: str = None, display_filename: str = None) -> bool:
+                               user_id: str = None, display_filename: str = None, source_email=None) -> bool:
     """
     Upload a document to the company-specific vector datastore with proper metadata.
     This enables incremental indexing during file upload.
@@ -2477,6 +2489,8 @@ def upload_to_vector_datastore(file_path: str, company_id: int = None, company_c
         filename = display_filename or file_path.split('/')[-1]
         structured_data["filename"] = filename
         structured_data["file_extension"] = filename.split('.')[-1] if '.' in filename else "unknown"
+        if source_email is not None and os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+            structured_data['source_email'] = source_email
 
         # Create the document
         document = discoveryengine_v1.Document(
@@ -2500,7 +2514,7 @@ def upload_to_vector_datastore(file_path: str, company_id: int = None, company_c
 
         print(f"📤 Uploading to datastore: {datastore_id}")
         print(f"🆔 Document ID: {document_id}")
-        print(f"🏷️ Metadata: {structured_data}")
+        print(f"🏷️ Metadata fields: {', '.join(sorted(structured_data))}")
 
         # Create the document
         operation = client.create_document(request=request)
@@ -2525,6 +2539,8 @@ def create_company_search_request(
     user_context: dict = None,
     folder_filters=None,
     resume_filters=None,
+    criteria_query: Optional[str] = None,
+    email_context_query: Optional[str] = None,
 ) -> 'discoveryengine_v1.SearchRequest':
     """
     Create a search request using company-specific datastore for automatic tenant isolation.
@@ -2549,6 +2565,12 @@ def create_company_search_request(
     # Base serving config
     serving_config = f"projects/{PROJECT_ID}/locations/{LOCATION}/collections/default_collection/dataStores/{datastore_id}/servingConfigs/default_config"
 
+    request_options = _folder_request_options(folder_filters, resume_filters)
+    if criteria_query is not None and os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+        request_options['criteria_query'] = criteria_query
+    if email_context_query is not None and os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+        request_options['email_context_query'] = _sanitize_user_text(email_context_query, max_len=250)
+
     # Create the search request
     request = discoveryengine_v1.SearchRequest(
         serving_config=serving_config,
@@ -2556,7 +2578,7 @@ def create_company_search_request(
         page_size=result_count,
         filter=_local_company_search_filter(user_context),
         content_search_spec=build_discovery_content_search_spec(discoveryengine_v1),
-        **_folder_request_options(folder_filters, resume_filters),
+        **request_options,
     )
 
     print(f"✅ Search will automatically be isolated to company datastore")
@@ -3263,10 +3285,10 @@ Education: {entities.get('education', {}).get('degree', 'Not available')}
 Work History: {', '.join([f"{exp.get('company', 'Company')} ({exp.get('duration', 'Duration')})" for exp in entities.get('work_experience', [])[:3]])}
 """
 
-        scorecard_prompt = SCORECARD_PROMPT.format(
+        scorecard_prompt = assessment_prompt(SCORECARD_PROMPT.format(
             job_posting=_untrusted_prompt_data(query, "job requirements", max_len=4000),
             resume_content=_untrusted_prompt_data(resume_content, "candidate profile")
-        )
+        ))
 
         contents = [
             types.Content(
@@ -3852,11 +3874,32 @@ def _enrich_scorecard_evidence(
     return scorecard
 
 
-async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_title: str = "Position", standardized_keywords: List[str] = None, token_tracker: TokenTracker = None, file_path: Optional[str] = None, user_context: Optional[dict] = None) -> Dict[str, Any]:
+def _assessment_rejected_before_keywords(scorecard, criteria):
+    """Only reject on fields the keyword pass cannot change."""
+    if (criteria is None or not isinstance(scorecard, dict) or not scorecard.get('candidate_overview')
+            or not isinstance(scorecard['candidate_overview'], dict) or not isinstance(scorecard.get('score_breakdown'), dict)):
+        return False
+    from search_criteria import evaluate_criteria
+    verdict = evaluate_criteria({'hr_scorecard': scorecard}, criteria)
+    return any(miss['criterion'] in {'location', 'experience_years', 'language'} for miss in verdict['misses'])
+
+
+def _scoring_brief(query, job_title):
+    brief = canonical_brief(query, job_title)
+    if brief and parse_search_criteria(brief[0]) == parse_search_criteria(query):
+        return brief
+    return None
+
+
+async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_title: str = "Position", standardized_keywords: List[str] = None, token_tracker: TokenTracker = None, file_path: Optional[str] = None, user_context: Optional[dict] = None, *, strict_criteria=None) -> Dict[str, Any]:
     """Generate comprehensive HR scorecard analysis for resume screening"""
     print(f"\n🏢 HR SCORECARD ANALYSIS STARTING")
     print(f"📝 Job requirements: '{query[:100]}...'")
     print(f"📄 Resume content length: {len(resume_content)} characters")
+
+    brief = _scoring_brief(query, job_title)
+    if brief:
+        query, job_title = brief
 
     # Retry configuration
     max_retries = 2
@@ -3874,11 +3917,19 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
             print(f"🧠 Using model: {model} for HR scorecard generation")
 
             # Create comprehensive HR scorecard prompt
-            hr_scorecard_prompt = HR_SCORECARD_PROMPT.format(
+            hr_scorecard_prompt = assessment_prompt(HR_SCORECARD_PROMPT.format(
                 job_posting=_untrusted_prompt_data(query, "job requirements", max_len=4000),
                 resume_content=_untrusted_prompt_data(resume_content, "resume")
-            )
+            ))
 
+            months, role_label = assessment_experience(resume_content, query, job_title)
+            if role_label:
+                hr_scorecard_prompt = f"Use {role_label} for relevant_experience from dated roles.\n" + hr_scorecard_prompt
+            if months:
+                hr_scorecard_prompt = (
+                    f"Use {experience_label(months)} for total employment, calculated from corroborated CV dates. "
+                    "Relevant experience cannot exceed this total.\n" + hr_scorecard_prompt
+                )
             contents = [
                 types.Content(
                     role="user",
@@ -3887,7 +3938,7 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
             ]
 
             generate_content_config = types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=0),
-                temperature=0.2,  # Lower temperature for consistent HR analysis
+                temperature=0.0 if brief else 0.2,
                 response_mime_type="application/json" if using_deepseek() else None,
                 top_p=0.8,
                 # 10000 = comfortable headroom for Gemini 2.5 Flash (which
@@ -4107,6 +4158,13 @@ async def analyze_resume_with_hr_scorecard(resume_content: str, query: str, job_
 
                 try:
                     scorecard_json = json.loads(clean_text)
+                    ground_experience(scorecard_json, months, role_label)
+                    if isinstance(scorecard_json, dict):
+                        scorecard_json["experience_status"] = experience_status(resume_content, months)
+                    if standardized_keywords and strict_criteria is not None:
+                        _sanitize_scorecard_identity(scorecard_json, file_path)
+                        if _assessment_rejected_before_keywords(scorecard_json, strict_criteria):
+                            return {'success': False, 'scorecard_type': 'criteria_rejected_before_keywords'}
                     overall_score = scorecard_json.get('candidate_overview', {}).get('overall_match_score', 0)
 
                     # ALWAYS apply standardized keyword analysis (replace any LLM-generated keywords)
@@ -4450,9 +4508,9 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️ Database setup error: {e} - continuing with limited functionality")
 
-    print("🎉 HR Agent API startup completed")
-
     if os.getenv("SMARTHR_LOCAL_MODE", "").lower() in {"1", "true", "yes", "on"}:
+        from vps_local.discovery_shim import initialize_search_schema
+        await asyncio.to_thread(initialize_search_schema)
         try:
             import asyncio as _asyncio
             from vps_local.discovery_shim import warm_search_runtime
@@ -4467,11 +4525,42 @@ async def startup_event():
 
     from services.task_queue import SearchWorker, local_queue_enabled
     if local_queue_enabled():
+        if using_deepseek():
+            from services.deepseek_provider import get_client
+            if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+                from services.search_preparation_cache import DurablePreparationCache
+                global _durable_jd_preparation
+                try:
+                    preparation = DurablePreparationCache(get_db_manager())
+                    await asyncio.to_thread(preparation.ensure_schema)
+                    _durable_jd_preparation = preparation
+                except Exception as exc:
+                    logger.warning('Durable search preparation unavailable: %s', type(exc).__name__)
+            try:
+                await asyncio.wait_for(asyncio.to_thread(lambda: get_client().chat.completions), timeout=12)
+            except Exception as exc:
+                logger.warning('Local AI client warmup unavailable: %s', type(exc).__name__)
         worker = SearchWorker(get_db_manager, run_hr_scorecard_task,
+            heartbeat_seconds=10, lease_seconds=45,
             max_active=int(os.getenv('TASK_MAX_ACTIVE', '2')),
-            max_attempts=int(os.getenv('TASK_MAX_ATTEMPTS', '3')))
+            max_attempts=int(os.getenv('TASK_MAX_ATTEMPTS', '3')),
+            timeout_seconds=int(os.getenv('TASK_SEARCH_TIMEOUT_SECONDS', '240')))
         worker.start()
         app.state.search_worker = worker
+
+    if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+        from services.managed_desktop import DesktopPool, DesktopScheduler, compatible_model, configured_companies
+        try:
+            database = await asyncio.to_thread(get_db_manager)
+            if database and await asyncio.to_thread(DesktopPool.installed, database):
+                companies = configured_companies() if compatible_model() else frozenset()
+                desktop = DesktopScheduler(DesktopPool(database, companies), _run_resume_worker, _search_cache_clear)
+                app.state.managed_desktop_scheduler = desktop
+                desktop.start()  # Drain already-saved jobs even after enrollment/offload is disabled.
+        except Exception as exc:
+            logger.warning('Managed desktop unavailable; keeping normal VPS indexing: %s', type(exc).__name__)
+
+    print("🎉 HR Agent API startup completed")
 
 
 @app.on_event("shutdown")
@@ -4479,6 +4568,9 @@ async def stop_search_worker():
     worker = getattr(app.state, 'search_worker', None)
     if worker:
         await worker.stop()
+    desktop = getattr(app.state, 'managed_desktop_scheduler', None)
+    if desktop:
+        await desktop.stop()
 
 # Health check endpoint for Cloud Run
 async def health_check():
@@ -6065,8 +6157,7 @@ def _resume_blob_name(folder, safe_name, *, stable_identity=False):
     return f"{folder}{unique_name}"
 
 
-def _store_resume_upload(db, *, bucket_name, blob_name, filename, content, content_type,
-                         user_id, company_id, company_code, source_received=None):
+def _persist_resume_upload(db, *, bucket_name, blob_name, filename, content, content_type, user_id, company_id):
     blob = _get_storage_client().bucket(bucket_name).blob(blob_name)
     with db.resume_upload_lock(company_id) as records:
         existing_id = records.get_resume_upload_id(company_id, blob_name) if company_id is not None else None
@@ -6076,24 +6167,91 @@ def _store_resume_upload(db, *, bucket_name, blob_name, filename, content, conte
         if existing_id is None:
             records.track_resume_upload(file_name=filename, file_path=blob_name, file_size=len(content),
                                         mime_type=content_type, user_id=user_id, company_id=company_id)
-    indexed = upload_to_vector_datastore(file_path=blob_name, company_id=company_id,
-                                         company_code=company_code, user_id=str(user_id),
-                                         display_filename=filename)
+
+
+def _record_resume_upload_metadata(db, bucket_name, blob_name, company_id, source_received=None):
     if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
         from services.resume_filters import record_metadata
         try:
             record_metadata(db, bucket_name, blob_name, company_id, received=source_received)
         except Exception as exc:
             logger.warning('CV stored; search date metadata update needs recovery: %s', type(exc).__name__)
+
+
+def _store_resume_upload(db, *, bucket_name, blob_name, filename, content, content_type,
+                         user_id, company_id, company_code, source_received=None, source_email=None):
+    _persist_resume_upload(db, bucket_name=bucket_name, blob_name=blob_name, filename=filename,
+                           content=content, content_type=content_type, user_id=user_id, company_id=company_id)
+    email_options = {'source_email': source_email} if source_email is not None else {}
+    indexed = upload_to_vector_datastore(file_path=blob_name, company_id=company_id,
+                                         company_code=company_code, user_id=str(user_id),
+                                         display_filename=filename, **email_options)
+    _record_resume_upload_metadata(db, bucket_name, blob_name, company_id, source_received)
     return indexed
 
 
-async def _run_resume_upload(db, **kwargs):
+def _manual_upload_batch_size():
+    if os.getenv('SMARTHR_LOCAL_MODE', '').lower() not in {'1', 'true', 'yes', 'on'}:
+        return 1
+    from vps_local.discovery_shim import MAX_RESUME_EMBED_BATCH
+    try:
+        return max(1, min(MAX_RESUME_EMBED_BATCH, int(os.getenv('SMARTHR_BULK_EMBED_BATCH_SIZE', '1'))))
+    except ValueError:
+        return 1
+
+
+def _store_resume_upload_batch(db, bucket_name, company_id, company_code, user_id, uploads, *, managed_pool=None):
+    from vps_local.discovery_shim import Document, index_resume_batch
+    outcomes = [None] * len(uploads)
+    saved = []
+    for i, upload in enumerate(uploads):
+        try:
+            _persist_resume_upload(db, bucket_name=bucket_name, company_id=company_id, user_id=user_id, **upload)
+            saved.append(i)
+            outcomes[i] = False
+        except Exception as exc:
+            logger.warning('Resume upload failed: %s', type(exc).__name__)
+
+    if not saved:
+        return outcomes
+    if managed_pool and len(saved) > 1:
+        try:
+            job = managed_pool.enqueue(company_id, bucket_name, [
+                {'key': uploads[i]['blob_name'], 'mime': get_mime_type_for_datastore(uploads[i]['blob_name'])} for i in saved
+            ])
+            if job:
+                return job, saved, outcomes
+        except Exception as exc:
+            logger.warning('Managed queue unavailable; indexing saved originals on VPS: %s', type(exc).__name__)
+    try:
+        documents = [Document(struct_data={'company_id': company_id}, content=Document.Content(
+            uri=f"gs://{bucket_name}/{uploads[i]['blob_name']}",
+            mime_type=get_mime_type_for_datastore(uploads[i]['blob_name']))) for i in saved]
+        result = index_resume_batch(documents)
+        if len(result) != len(saved):
+            raise ValueError('Unexpected bulk indexing response')
+        for i, operation in zip(saved, result, strict=True):
+            outcomes[i] = operation.indexed
+            if not operation.indexed:
+                logger.warning('Resume indexing did not complete: %s', operation.error_code)
+    except Exception as exc:
+        logger.warning('Bulk indexing unavailable; using individual indexing: %s', type(exc).__name__)
+        for i in saved:
+            upload = uploads[i]
+            outcomes[i] = upload_to_vector_datastore(file_path=upload['blob_name'], company_id=company_id,
+                company_code=company_code, user_id=str(user_id), display_filename=upload['filename'])
+
+    for i in saved:
+        _record_resume_upload_metadata(db, bucket_name, uploads[i]['blob_name'], company_id)
+    return outcomes
+
+
+async def _run_resume_worker(function, *args, **kwargs):
     # Bound CPU indexing and database use without blocking unrelated API requests.
     slots = _resume_upload_slots
     await slots.acquire()
     try:
-        worker = asyncio.create_task(asyncio.to_thread(_store_resume_upload, db, **kwargs))
+        worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
     except BaseException:
         slots.release()
         raise
@@ -6108,6 +6266,16 @@ async def _run_resume_upload(db, **kwargs):
     worker.add_done_callback(finished)
     # A disconnected caller must not free capacity while its thread is still writing.
     return await asyncio.shield(worker)
+
+
+async def _run_resume_upload(db, **kwargs):
+    return await _run_resume_worker(_store_resume_upload, db, **kwargs)
+
+
+from services.managed_desktop_routes import create_managed_desktop_router
+
+app.include_router(create_managed_desktop_router(
+    require_tenant_admin, lambda user: _get_company_id(user), _is_secure_request, _run_resume_worker, limiter))
 
 
 async def process_scraped_attachments(scraped_emails: List[Dict[str, Any]], folder_path: str, user: dict) -> Dict[str, Any]:
@@ -6166,6 +6334,8 @@ async def process_scraped_attachments(scraped_emails: List[Dict[str, Any]], fold
     for email_data in scraped_emails:
         email_id = email_data['id']
         email_subject = email_data['subject']
+        from services.email_context import build_context
+        source_email = build_context(email_data)
 
         for attachment in email_data['attachments']:
             try:
@@ -6220,6 +6390,7 @@ async def process_scraped_attachments(scraped_emails: List[Dict[str, Any]], fold
                     company_code=company_code,
                     user_id=user['id'],
                     source_received=email_data.get('date'),
+                    source_email=source_email,
                 )
 
                 upload_results.append({
@@ -6491,9 +6662,48 @@ async def upload_files(
                               in config['upload']['allowed_extensions'] for f in files)
         await _check_resume_upload_limit(db, company_id, files_to_upload)
 
-        upload_results = []
-        batch_success_count = 0
-        batch_error_count = 0
+        upload_results = [None] * len(files)
+        pending = []
+        pending_bytes = 0
+        batch_size = _manual_upload_batch_size()
+        company = user.get('company')
+        company_code = company.get('company_code') if isinstance(company, dict) else getattr(company, 'company_code', None)
+
+        async def flush_uploads():
+            nonlocal pending_bytes
+            if not pending:
+                return
+            if len(pending) == 1:
+                try:
+                    outcome = await _run_resume_upload(db, bucket_name=bucket_name,
+                        company_id=company_id, company_code=company_code, user_id=user['id'], **pending[0][1])
+                except Exception as exc:
+                    logger.warning('Resume upload failed: %s', type(exc).__name__)
+                    outcome = None
+                outcomes = [outcome]
+            else:
+                desktop = getattr(request.app.state, 'managed_desktop_scheduler', None)
+                scheduling = (desktop is not None and desktop.task is not None and not desktop.task.done()
+                              and company_id in desktop.pool.companies and _resume_upload_slots.locked())
+                options = {'managed_pool': desktop.pool} if scheduling else {}
+                outcomes = await _run_resume_worker(_store_resume_upload_batch, db, bucket_name,
+                    company_id, company_code, user['id'], [upload for _, upload in pending], **options)
+                if isinstance(outcomes, tuple):
+                    job, saved, outcomes = outcomes
+                    indexed = await desktop.wait(job)
+                    if indexed is not None:
+                        for i, ready in zip(saved, indexed, strict=True):
+                            outcomes[i] = ready
+            for (index, upload), indexed in zip(pending, outcomes, strict=True):
+                result = {'filename': upload['filename'], 'success': indexed is not None, 'batch_info': batch_info}
+                if indexed is None:
+                    result['error'] = 'Upload could not be completed. Please try again shortly.'
+                else:
+                    result.update(gcs_path=f"gs://{bucket_name}/{upload['blob_name']}",
+                                  size=len(upload['content']), folder=upload_folder, vector_indexed=indexed)
+                upload_results[index] = result
+            pending.clear()
+            pending_bytes = 0
 
         print(f"\n🔄 Processing {len(files)} files in batch{batch_log}")
 
@@ -6507,24 +6717,22 @@ async def upload_files(
 
             if file_ext not in allowed_extensions:
                 print(f"❌ File {file.filename} rejected: unsupported type {file_ext}")
-                upload_results.append({
+                upload_results[i] = {
                     "filename": file.filename,
                     "success": False,
                     "error": f"Unsupported file type. Allowed: {', '.join(allowed_extensions)}"
-                })
-                batch_error_count += 1
+                }
                 continue
 
             # Check file size before reading content
             file_size = file.size if hasattr(file, 'size') else None
             if file_size and file_size > MAX_FILE_SIZE:
                 print(f"❌ File {file.filename} rejected: too large ({file_size:,} bytes > {MAX_FILE_SIZE:,} bytes)")
-                upload_results.append({
+                upload_results[i] = {
                     "filename": file.filename,
                     "success": False,
                     "error": f"File too large. Maximum size allowed: {MAX_FILE_SIZE // (1024*1024)}MB, file size: {file_size // (1024*1024)}MB"
-                })
-                batch_error_count += 1
+                }
                 continue
 
             # Read file content with size validation
@@ -6532,74 +6740,39 @@ async def upload_files(
             content = await file.read(MAX_FILE_SIZE + 1)
             if len(content) > MAX_FILE_SIZE:
                 print(f"❌ File {file.filename} rejected: content too large ({len(content):,} bytes)")
-                upload_results.append({
+                upload_results[i] = {
                     "filename": file.filename,
                     "success": False,
                     "error": f"File too large. Maximum size allowed: {MAX_FILE_SIZE // (1024*1024)}MB, actual size: {len(content) // (1024*1024)}MB"
-                })
-                batch_error_count += 1
+                }
                 continue
 
             is_valid_payload, payload_error = validate_resume_payload(file.filename, content)
             if not is_valid_payload:
                 print(f"❌ File {file.filename} rejected: invalid payload for {file_ext}")
-                upload_results.append({
+                upload_results[i] = {
                     "filename": file.filename,
                     "success": False,
                     "error": payload_error
-                })
-                batch_error_count += 1
+                }
                 continue
 
-            try:
-                # Sanitize filename to prevent path injection via crafted filenames
-                safe_name = _sanitize_object_path(file.filename) or 'unnamed'
-                # Upload to GCS
-                blob_name = _resume_blob_name(upload_folder, safe_name)
-
-                # Upload to vector datastore for immediate searchability (incremental indexing)
-                company_code = None
-                if user.get('company'):
-                    if isinstance(user['company'], dict):
-                        company_code = user['company'].get('company_code')
-                    else:
-                        company_code = getattr(user['company'], 'company_code', None)
-
-                print(f"🔍 Adding {file.filename} to vector datastore")
-                vector_upload_success = await _run_resume_upload(
-                    db, bucket_name=bucket_name, blob_name=blob_name,
-                    filename=file.filename, content=content, content_type=file.content_type,
-                    company_id=company_id,
-                    company_code=company_code,
-                    user_id=user['id']
-                )
-
-                upload_results.append({
-                    "filename": file.filename,
-                    "success": True,
-                    "gcs_path": f"gs://{bucket_name}/{blob_name}",
-                    "size": len(content),
-                    "folder": upload_folder,
-                    "vector_indexed": vector_upload_success,
-                    "batch_info": batch_info
-                })
-
-                batch_success_count += 1
-                print(f"✅ Successfully processed {file.filename}")
-
-            except Exception as e:
-                logger.warning('Resume upload failed: %s', type(e).__name__)
-                upload_results.append({
-                    "filename": file.filename,
-                    "success": False,
-                    "error": "Upload could not be completed. Please try again shortly.",
-                    "batch_info": batch_info
-                })
-                batch_error_count += 1
+            # Bound the memory held by the embedding group independently of the request limit.
+            if pending_bytes + len(content) > 16 * 1024 * 1024:
+                await flush_uploads()
+            safe_name = _sanitize_object_path(file.filename) or 'unnamed'
+            pending.append((i, dict(blob_name=_resume_blob_name(upload_folder, safe_name), filename=file.filename,
+                                    content=content, content_type=file.content_type)))
+            pending_bytes += len(content)
+            if len(pending) == batch_size:
+                await flush_uploads()
 
             # Reset file position for next iteration
             await file.seek(0)
 
+        await flush_uploads()
+        batch_success_count = sum(result['success'] for result in upload_results)
+        batch_error_count = len(files) - batch_success_count
         # Log batch completion
         print(f"\n✅ BATCH UPLOAD COMPLETED{batch_log}")
         print(f"📊 Results: {batch_success_count} successful, {batch_error_count} failed")
@@ -6664,6 +6837,60 @@ async def get_config(user: dict = Depends(require_auth)):
             "default_folder": config.get("gcs", {}).get("default_folder", ""),
         },
     }
+
+@app.post('/api/similar-candidates')
+@limiter.limit('10/minute')
+async def similar_candidates(
+    request: Request,
+    query: str = Form(...),
+    result_count: int = Form(10),
+    near_only: bool = Form(False),
+    folders: Annotated[Optional[str], Form()] = None,
+    filters: Annotated[Optional[str], Form()] = None,
+    user: dict = Depends(require_auth),
+):
+    query = _sanitize_user_text(query, max_len=4000)
+    if not query.strip():
+        raise HTTPException(status_code=400, detail='Enter candidate requirements.')
+    if len(parse_search_criteria(query).required_skills) > 32:
+        raise HTTPException(status_code=422, detail='Use no more than 32 explicit required skills for similar profiles.')
+    selected = _parse_search_folders(folders)
+    filtering = _parse_resume_filters(filters)
+    count = clamp_result_count(result_count, default=10, max_value=MAX_HR_SCORECARD_RESULTS)
+    tenant = _local_company_search_filter(user)
+    if os.getenv('SMARTHR_LOCAL_MODE', '').lower() not in {'1', 'true', 'yes', 'on'}:
+        raise HTTPException(status_code=501, detail='Similar candidate previews are unavailable.')
+    db = get_db_manager()
+    if not db:
+        raise HTTPException(status_code=503, detail='Candidate search is temporarily unavailable.')
+    try:
+        company_id = _get_company_id(user)
+        if company_id:
+            await asyncio.to_thread(db.check_search_limit, company_id)
+        from services.resume_folders import searchable_count
+        from services.similar_candidates import search
+        results = []
+        if await request.is_disconnected():
+            raise HTTPException(status_code=499, detail='Search request closed.')
+        available = await asyncio.to_thread(searchable_count, db, user, selected, filtering, timeout_ms=5000)
+        if await request.is_disconnected():
+            raise HTTPException(status_code=499, detail='Search request closed.')
+        if available:
+            options = {'near_only': True} if near_only else {}
+            results = await asyncio.to_thread(search, query, count, tenant, selected, filtering, **options)
+        return {'success': True, 'query': query, 'match_mode': 'similar',
+                'verification': 'indexed_profile_only', 'paid_ai_calls': 0,
+                'requested_result_count': count, 'total_results': len(results),
+                'folder_filters': selected or [], 'resume_filters': filtering,
+                'results': results}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if 'maximum search limit' in str(exc).lower():
+            raise HTTPException(status_code=400, detail='Your company has reached its maximum search limit.') from None
+        logging.warning('Similar candidate preview failed: %s', type(exc).__name__)
+        raise HTTPException(status_code=503, detail='Similar candidates could not be loaded. Please try again.') from None
+
 
 @app.post("/api/search-vector")
 async def search_vector(
@@ -8282,14 +8509,16 @@ async def smart_search_legacy_redirect(
 @app.get("/api/vector-status")
 async def get_vector_status(user: dict = Depends(require_auth)):
     """Get current vector search configuration status"""
+    local = os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}
     credentials_exist = os.path.exists(CREDENTIALS_PATH) or bool(os.environ.get("K_SERVICE"))
     return {
-        "configured": credentials_exist,
+        "configured": local or credentials_exist,
+        "backend": "pgvector" if local else "discovery_engine",
         "project_id": PROJECT_ID,
         "location": LOCATION,
         "datastore_id": get_company_resources(user)[1],
         "credentials_found": credentials_exist,
-        "credentials_path": CREDENTIALS_PATH
+        "credentials_path": None
     }
 
 @app.post("/api/multi-query-search")
@@ -9271,7 +9500,7 @@ async def process_hr_scorecard_task(request: Request):
 
 async def run_hr_scorecard_task(task_payload):
     """Shared execution path for signed Cloud Tasks and the durable VPS worker."""
-    from services.task_lease import PermanentTaskError, TaskLeaseLost, current_lease
+    from services.task_lease import PermanentTaskError, SearchAssessmentUnavailable, TaskLeaseLost, current_lease
     lease = current_lease.get()
     try:
         task_id = task_payload.get('task_id')
@@ -9328,21 +9557,42 @@ async def run_hr_scorecard_task(task_payload):
         token_tracker = TokenTracker()
         start_time = time.time()
 
+        if os.getenv('SMARTHR_LOCAL_MODE', '').lower() in {'1', 'true', 'yes', 'on'}:
+            from services.resume_folders import named_resumes
+            name_results = await asyncio.to_thread(named_resumes, db_idem, user_data, query, job_title,
+                                                   folder_filters, resume_filters, result_count)
+            if name_results is not None:
+                await asyncio.to_thread(db_idem.complete_hr_task, task_id, name_results,
+                    {'step': 'completed', 'mode': 'name_lookup', 'requested_results': result_count,
+                     'returned_results': len(name_results), 'processing_time_seconds': round(time.time()-start_time, 2),
+                     'token_usage': token_tracker.get_summary()}, lease[1] if lease else None)
+                return {'success': True, 'results': len(name_results)}
+
         if folder_filters or resume_filters:
             from services.resume_folders import searchable_count
             if not await asyncio.to_thread(searchable_count, db_idem, user_data, folder_filters, resume_filters):
                 await asyncio.to_thread(db_idem.complete_hr_task, task_id, [],
                     {'step': 'completed', 'results': 0, 'requested_results': result_count,
-                     'returned_results': 0, 'exact_match_shortfall': result_count}, lease[1] if lease else None)
+                     'returned_results': 0, 'exact_match_shortfall': result_count,
+                     'processing_time_seconds': round(time.time() - start_time, 2),
+                     'token_usage': token_tracker.get_summary()}, lease[1] if lease else None)
                 return {'success': True, 'results': 0, 'message': 'No searchable CVs in the selected folders'}
 
-        # Run both keyword-extraction LLM calls in parallel (was sequential)
+        # Keep history and strict filtering on the original request. Equivalent
+        # bilingual briefs share preparation, document scoring and cache keys.
         await asyncio.to_thread(update_task_status, task_id, 'running', {'step': 'extracting_keywords'})
-
-        jd_keyword_result, search_optimization = await asyncio.gather(
-            asyncio.to_thread(_prepare_search_input, "keywords", query, user_data, token_tracker),
-            asyncio.to_thread(_prepare_search_input, "query", query, user_data, token_tracker),
-        )
+        brief = _scoring_brief(query, job_title)
+        scoring_query, scoring_title = brief or (query, job_title)
+        if brief:
+            jd_keyword_result = await asyncio.to_thread(
+                _prepare_search_input, "keywords", scoring_query, user_data, token_tracker)
+            optimized_query = scoring_query
+        else:
+            jd_keyword_result, search_optimization = await asyncio.gather(
+                asyncio.to_thread(_prepare_search_input, "keywords", query, user_data, token_tracker),
+                asyncio.to_thread(_prepare_search_input, "query", query, user_data, token_tracker),
+            )
+            optimized_query = search_optimization.get('optimized_query', query)
         standardized_keywords = jd_keyword_result.get('all_keywords', [])
 
         if len(standardized_keywords) == 0:
@@ -9351,8 +9601,6 @@ async def run_hr_scorecard_task(task_payload):
                 raise PermanentTaskError(error_msg)
             update_task_status(task_id, 'failed', error=error_msg)
             return {"success": False, "error": error_msg}
-
-        optimized_query = search_optimization.get('optimized_query', query)
 
         # Vector search using company-specific datastore
         await asyncio.to_thread(update_task_status, task_id, 'running', {'step': 'searching_candidates'})
@@ -9388,6 +9636,8 @@ async def run_hr_scorecard_task(task_payload):
             user_context=user,
             folder_filters=folder_filters,
             resume_filters=resume_filters,
+            criteria_query=query,
+            email_context_query=scoring_title,
         )
 
         response = await asyncio.to_thread(client.search, request_obj)
@@ -9413,6 +9663,7 @@ async def run_hr_scorecard_task(task_payload):
                     user_context=user,
                     folder_filters=folder_filters,
                     resume_filters=resume_filters,
+                    email_context_query=job_title,
                 )
                 fallback_resp = await asyncio.to_thread(client.search, fallback_req)
                 fb_results = list(fallback_resp.results)
@@ -9421,7 +9672,7 @@ async def run_hr_scorecard_task(task_payload):
                     result_list = fb_results
                     found_count = len(fb_results)
             except Exception as fb_err:
-                logging.error("Raw-query fallback failed: %s", fb_err)
+                raise RuntimeError('Raw-query retrieval could not be completed') from fb_err
 
         if folder_filters:
             result_list = [result for result in result_list if source_in_folders(
@@ -9431,7 +9682,9 @@ async def run_hr_scorecard_task(task_payload):
         if found_count == 0:
             await asyncio.to_thread(db_idem.complete_hr_task, task_id, [],
                 {'step': 'completed', 'results': 0, 'requested_results': result_count,
-                 'returned_results': 0, 'exact_match_shortfall': result_count}, lease[1] if lease else None)
+                 'returned_results': 0, 'exact_match_shortfall': result_count,
+                 'processing_time_seconds': round(time.time() - start_time, 2),
+                 'token_usage': token_tracker.get_summary()}, lease[1] if lease else None)
             return {"success": True, "results": 0, "message": "No candidates found"}
 
         # Generate HR scorecards for filtered results — in PARALLEL, with a
@@ -9444,7 +9697,7 @@ async def run_hr_scorecard_task(task_payload):
             'progress_percent': 0,
         })
 
-        from services.scorecard_cache import signature as scorecard_signature
+        from services.scorecard_cache import assessment_lock, signature as scorecard_signature
         from services.analysis_quality import verified_scorecard
 
         db_cache = None
@@ -9461,12 +9714,13 @@ async def run_hr_scorecard_task(task_payload):
             else:
                 cache_company_id = getattr(user['company'], 'id', None)
 
-        # Concurrency cap — Gemini 2.5 Flash regional quota easily handles
-        # 10+ concurrent. Bump via SCORECARD_CONCURRENCY env var.
+        # Keep cache and document reads parallel. Queue fresh assessments here
+        # instead of consuming provider admission time while waiting for a slot.
         max_concurrency = max(1, min(int(os.getenv('SCORECARD_CONCURRENCY', '15')), 32))
-        sem = asyncio.Semaphore(max_concurrency)
+        from services.deepseek_provider import MAX_CONCURRENT
+        sem = asyncio.Semaphore(min(max_concurrency, MAX_CONCURRENT) if using_deepseek() else max_concurrency)
         progress_lock = asyncio.Lock()
-        completed_counter = {'n': 0, 'cache_hits': 0, 'analysis_failures': 0, 'unreadable': 0}
+        completed_counter = {'n': 0, 'cache_hits': 0, 'analysis_failures': 0, 'unreadable': 0, 'pre_keyword_rejections': 0}
         user_bucket, _user_datastore = get_company_resources(user)
 
         async def _process_one(idx: int, result):
@@ -9514,8 +9768,11 @@ async def run_hr_scorecard_task(task_payload):
                             blob.reload()
                             return blob.generation
                         version = await asyncio.to_thread(_resume_version)
-                        jd_hash = scorecard_signature(query, job_title, user_bucket,
-                                                      file_path_for_cache, version, HR_SCORECARD_PROMPT)
+                        jd_hash = scorecard_signature(scoring_query, scoring_title, user_bucket,
+                            file_path_for_cache, version, assessment_prompt(HR_SCORECARD_PROMPT),
+                            keywords=standardized_keywords,
+                            auxiliary_prompts=(ENTITY_EXTRACTION_PROMPT, SCORECARD_PROMPT,
+                                               KEYWORD_MATCHING_PROMPT) + (("bilingual-brief-v1",) if brief else ()))
                     except Exception:
                         logging.warning("Resume metadata unavailable; bypassing scorecard cache.")
 
@@ -9612,16 +9869,22 @@ async def run_hr_scorecard_task(task_payload):
                             file_content = "Direct analysis"
 
                 if file_content and 'gemini_analysis' not in document_data:
+                    assessment_options = {}
+                    if (using_deepseek() and os.getenv('SMARTHR_EARLY_CRITERIA_REJECTION') == '1'
+                            and not task_search_criteria.is_empty()):
+                        assessment_options['strict_criteria'] = task_search_criteria
                     async with sem:
                         hr_analysis = await analyze_resume_with_hr_scorecard(
-                            file_content, query, job_title,
+                            file_content, scoring_query, scoring_title,
                             standardized_keywords, token_tracker,
-                            file_path=file_path_for_cache, user_context=user
+                            file_path=file_path_for_cache, user_context=user, **assessment_options
                         )
                     document_data["gemini_analysis"] = hr_analysis
                     document_data["analysis_type"] = "comprehensive_hr_scorecard"
                     hr_analysis['input_source'] = 'full_document'
-                    if not verified_scorecard(hr_analysis):
+                    if hr_analysis.get('scorecard_type') == 'criteria_rejected_before_keywords':
+                        completed_counter['pre_keyword_rejections'] += 1
+                    elif not verified_scorecard(hr_analysis):
                         completed_counter['analysis_failures'] += 1
 
                     # Persist to cache on success
@@ -9674,25 +9937,24 @@ async def run_hr_scorecard_task(task_payload):
                 })
             return document_data
 
-        # Only score enough additional CVs to fill the remaining verified slots.
-        results = []
-        batch_start = 0
-        from services.task_queue import gather_candidates
-        while batch_start < len(result_list) and len(results) < result_count:
-            batch_size = min(max_concurrency, result_count - len(results))
-            batch = result_list[batch_start:batch_start + batch_size]
-            batch_results = await gather_candidates([
-                _process_one(batch_start + i, r) for i, r in enumerate(batch)
-            ])
-            batch_start += len(batch)
-            batch_results = [r for r in batch_results
-                if verified_scorecard(r.get('gemini_analysis'))]
-            apply_criteria_to_results(batch_results, task_search_criteria, strict=True, min_kept=0)
-            results.extend(batch_results)
-            print(f"Exact-match fill progress: {len(results)}/{result_count} after {batch_start}/{found_count} CVs")
+        from services.task_queue import fill_candidates
+
+        async def _assess_exact(index, item):
+            if brief and db_cache and item.document:
+                async with assessment_lock(cache_company_id, user_bucket, item.document.name, brief):
+                    row = await _process_one(index, item)
+            else:
+                row = await _process_one(index, item)
+            if not verified_scorecard(row.get('gemini_analysis')):
+                return None
+            matches = apply_criteria_to_results([row], task_search_criteria, strict=True, min_kept=0)
+            return row if matches else None
+
+        results = await fill_candidates(result_list, _assess_exact, limit=result_count,
+                                        concurrency=max_concurrency)
 
         if not results and completed_counter['analysis_failures']:
-            raise RuntimeError("Candidate assessment failed; no unverified results were accepted")
+            raise SearchAssessmentUnavailable()
 
         # Build hr_scorecards list from successful analyses
         hr_scorecards = [
@@ -9748,13 +10010,18 @@ async def run_hr_scorecard_task(task_payload):
                 'requested_results': result_count,
                 'returned_results': len(results),
                 'candidate_pool_size': fetch_count,
+                'retrieval_email_context_matches': sum((getattr(r.document, 'struct_data', None) or {}).get('email_context_match') is True
+                    for r in result_list if r.document),
+                'cache_hits': completed_counter['cache_hits'],
                 'exact_match_shortfall': max(0, result_count - len(results)),
                 'search_criteria': task_search_criteria.to_dict(),
+                'has_strict_criteria': not task_search_criteria.is_empty(),
                 'successful_scorecards': len([r for r in results if r.get('analysis_type') == 'comprehensive_hr_scorecard']),
                 'processing_time_seconds': round(processing_time, 2),
                 'token_usage': token_summary,
                 'unreadable_candidates': completed_counter['unreadable'],
                 'assessment_failures': completed_counter['analysis_failures'],
+                'pre_keyword_rejections': completed_counter['pre_keyword_rejections'],
                 'assessed_candidates': completed_counter['n'],
             }
 
@@ -9875,9 +10142,11 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                 normalized_results.append({
                     'id': str(row_dict['id']),
                     'document_name': row_dict.get('candidate_name') or 'Candidate',
+                    'criteria_match': row_dict.get('criteria_match'),
                     'file_path': row_dict.get('file_path'),
                     'gemini_analysis': gemini_analysis,
-                    'analysis_type': 'comprehensive_hr_scorecard',
+                    'analysis_type': 'candidate_name_match' if gemini_analysis.get('scorecard_type') == 'candidate_name_match'
+                    else 'comprehensive_hr_scorecard',
                     'match_score': row_dict.get('match_score') or gemini_analysis.get('match_score', 0),
                 })
                 if gemini_analysis.get('success') and gemini_analysis.get('hr_scorecard'):
@@ -9894,6 +10163,8 @@ async def get_hr_scorecard_task_results(task_id: str, user: dict = Depends(requi
                 "query": task_status.get('query', ''),
                 "job_title": task_status.get('job_title', 'Position'),
                 "search_strategy": "hr_scorecard_comprehensive",
+                "assessment_incomplete": bool(progress.get('assessment_failures')),
+                "has_strict_criteria": progress.get('has_strict_criteria') is True,
                 "total_results": total,
                 "results": normalized_results,
                 "hr_scorecards": hr_scorecards,
@@ -11066,7 +11337,7 @@ async def get_search_history(
 
         # For tenant users and tenant admins, only show their own searches
         # For super admins, show all searches
-        if user['user_type'] in ['tenant_user', 'tenant_admin']:
+        if user['user_type'] != 'super_admin':
             company_id = _get_company_id(user)
             if not company_id:
                 raise HTTPException(403, 'Company context required')
@@ -11074,12 +11345,12 @@ async def get_search_history(
         else:  # super_admin
             user_filter = {}
 
-        history = db.get_search_history(
+        history = await asyncio.to_thread(db.get_search_history,
             limit=effective_page_size,
             offset=effective_offset,
             **user_filter,
         )
-        total = db.count_search_history(**user_filter)
+        total = await asyncio.to_thread(db.count_search_history, **user_filter)
 
         # Convert datetime objects to strings for JSON serialization
         for item in history:
@@ -11099,9 +11370,11 @@ async def get_search_history(
             "page_size": effective_page_size,
             "has_more": effective_offset + len(history) < total,
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Error fetching search history: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch search history: {str(e)}")
+        logger.warning('Search history could not be loaded: %s', type(e).__name__)
+        raise HTTPException(status_code=500, detail='Search history is temporarily unavailable.') from None
 
 @app.get("/api/search-results/{search_id}")
 async def get_saved_search_results(search_id: int, user: dict = Depends(require_auth)):
@@ -11134,6 +11407,7 @@ async def get_saved_search_results(search_id: int, user: dict = Depends(require_
             formatted_result = {
                 "id": str(result['id']),
                 "document_name": result['candidate_name'],
+                "criteria_match": result.get('criteria_match'),
                 "relevance_score": 0.0,
                 "file_path": result['file_path'],
                 "gemini_analysis": result['gemini_analysis'],
@@ -11271,7 +11545,26 @@ def _application_amount(value, label):
     return format(amount.normalize(), 'f')
 
 
-def _application_settings(value):
+def _application_arabic(value, questions):
+    """Bind each translation to its source question, never just its position."""
+    if not isinstance(value, dict) or value.get("reviewed") is not True:
+        raise HTTPException(status_code=422, detail="Review both versions of the job terms and pay before saving.")
+    result = {"reviewed": True}
+    for key, minimum, maximum in (("title", 2, 180), ("description", 20, 12000)):
+        raw = value.get(key)
+        if not isinstance(raw, str) or len(raw) > maximum or len(_sanitize_user_text(raw, maximum)) < minimum:
+            raise HTTPException(status_code=422, detail=f"Enter an Arabic {key} of {minimum} to {maximum} characters.")
+        result[key] = _sanitize_user_text(raw, maximum)
+    translations = value.get("questions", {})
+    if not isinstance(translations, dict) or len(translations) > 6 or (
+            questions is not None and not set(translations).issubset(questions)):
+        raise HTTPException(status_code=422, detail="Review the Arabic questions against the current job page.")
+    translated = _application_questions(list(translations.values()))
+    result["questions"] = dict(zip(translations, translated))
+    return result
+
+
+def _application_settings(value, questions=None):
     if value is None:
         value = {}
     if not isinstance(value, dict):
@@ -11327,6 +11620,7 @@ def _application_settings(value):
         clean_fields[key] = selected
 
     return {
+        **({"arabic": _application_arabic(value["arabic"], questions)} if "arabic" in value else {}),
         'banner': {'headline': headline, 'image_url': banner_image_url, 'color': banner_color.lower()},
         'work_arrangement': arrangement,
         'resume_policy': resume_policy,
@@ -11348,9 +11642,9 @@ def _application_page_fields(payload):
     employment_type = _sanitize_user_text(payload.get('employment_type') or 'Full-time', 80)
     if len(title) < 2 or len(description) < 20:
         raise HTTPException(status_code=422, detail='Add a job title and a description of at least 20 characters.')
-    return (title, description, location, employment_type,
-            _application_questions(payload.get('custom_questions', [])),
-            _application_settings(payload.get('application_settings')))
+    questions = _application_questions(payload.get('custom_questions', []))
+    return (title, description, location, employment_type, questions,
+            _application_settings(payload.get('application_settings'), questions))
 
 
 def _application_company_id(user, requested_company_id=None):
@@ -11558,7 +11852,7 @@ async def get_public_application_page(request: Request, public_token: str):
     db = get_db_manager()
     with db.get_cursor() as (cursor, _conn):
         cursor.execute('''SELECT p.title,p.description,p.location,p.employment_type,p.custom_questions,
-            p.application_settings,c.company_name FROM job_application_pages p JOIN tenant_companies c ON c.id=p.company_id
+            p.application_settings,p.version,c.company_name FROM job_application_pages p JOIN tenant_companies c ON c.id=p.company_id
             WHERE p.public_token=%s AND p.status='published' AND c.is_active IS DISTINCT FROM FALSE''',
             (public_token,))
         page = cursor.fetchone()
@@ -11584,6 +11878,8 @@ async def submit_public_application(
     resume_url: str = Form(''),
     portfolio_url: str = Form(''),
     answers: str = Form('{}'),
+    page_version: Optional[int] = Form(None, ge=1),
+    application_language: str = Form('en'),
     consent: bool = Form(False),
     company_website: str = Form(''),
 ):
@@ -11607,14 +11903,18 @@ async def submit_public_application(
 
     db = get_db_manager()
     with db.get_cursor() as (cursor, _conn):
-        cursor.execute('''SELECT p.id,p.company_id,p.created_by_user_id,p.custom_questions,p.application_settings,c.company_code,
+        cursor.execute('''SELECT p.id,p.company_id,p.created_by_user_id,p.custom_questions,p.application_settings,p.version,c.company_code,
             c.gcs_bucket_name FROM job_application_pages p JOIN tenant_companies c ON c.id=p.company_id
             WHERE p.public_token=%s AND p.status='published' AND c.is_active IS DISTINCT FROM FALSE''',
             (public_token,))
         page = cursor.fetchone()
     if not page:
         raise HTTPException(status_code=404, detail='This application page is unavailable.')
+    changed_message = 'This job page was updated. Keep a copy of your answers, then reload the page to review the latest form.'
+    if page_version is not None and page_version != page['version']:
+        raise HTTPException(status_code=409, detail=changed_message)
     settings = _application_settings(page.get('application_settings'))
+    localized = settings.get('arabic', {}).get('questions', {}) if application_language == 'ar' else {}
     fields = settings['fields']
     phone_value = _sanitize_user_text(phone, 40) if fields['phone'] else ''
     location_value = _sanitize_user_text(location, 180) if fields['location'] else ''
@@ -11651,7 +11951,7 @@ async def submit_public_application(
     if set(supplied_answers) - {str(i) for i in range(len(questions))}:
         raise HTTPException(status_code=422, detail='Review your answers and submit again.')
     clean_answers = {}
-    for key, question in enumerate(questions):
+    for key in range(len(questions)):
         raw_answer = supplied_answers.get(str(key), '')
         if not isinstance(raw_answer, str) or len(raw_answer) > 1000:
             raise HTTPException(status_code=422, detail='Keep each application answer to 1,000 characters or fewer.')
@@ -11685,11 +11985,22 @@ async def submit_public_application(
     from psycopg2 import IntegrityError
     try:
         with db.get_cursor() as (cursor, _conn):
+            # File validation may have yielded. Serialize reservation with page edits,
+            # closure and company deactivation, without holding locks during upload.
+            cursor.execute('''SELECT p.version FROM job_application_pages p JOIN tenant_companies c ON c.id=p.company_id
+                WHERE p.id=%s AND p.company_id=%s AND p.status='published' AND c.is_active IS DISTINCT FROM FALSE
+                FOR SHARE OF p,c''', (page['id'], company_id))
+            current_page = cursor.fetchone()
+            if not current_page:
+                raise HTTPException(status_code=404, detail='This application page is no longer accepting submissions.')
+            if current_page['version'] != page['version']:
+                raise HTTPException(status_code=409, detail=changed_message)
             cursor.execute('''INSERT INTO job_applications(page_id,company_id,candidate_name,normalized_email,
-                phone,location,years_experience,linkedin_url,resume_url,portfolio_url,answers,consent_at,status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,NOW(),%s) RETURNING id''',
+                phone,location,years_experience,linkedin_url,resume_url,portfolio_url,answers,answer_questions,consent_at,status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,NOW(),%s) RETURNING id''',
                 (page['id'], company_id, name, email_value, phone_value, location_value, experience,
                  linkedin_value, resume_link, portfolio_value, json.dumps(clean_answers),
+                 json.dumps({key: localized.get(questions[int(key)], questions[int(key)]) for key in clean_answers}),
                  'processing' if has_upload else 'received'))
             application_id = cursor.fetchone()['id']
     except IntegrityError as exc:
@@ -11885,13 +12196,17 @@ async def delete_empty_job_application_page(page_id: int, request: Request, comp
 @app.get('/api/job-application-pages/{page_id}/applications.csv')
 @limiter.limit('20/minute')
 async def export_job_applications_csv(page_id: int, request: Request, company_id: Optional[int] = None,
+                                      onboarding: bool = False,
                                       user: dict = Depends(require_auth)):
     import csv
+    if onboarding and user.get('user_type') not in {'super_admin', 'tenant_admin'}:
+        raise HTTPException(status_code=403, detail='Onboarding exports require a workspace administrator.')
     company_id = _application_company_id(user, company_id)
     db = get_db_manager()
     with db.get_cursor() as (cursor, _conn):
         cursor.execute('''SELECT title FROM job_application_pages WHERE id=%s AND company_id=%s''', (page_id, company_id))
-        if not cursor.fetchone():
+        page = cursor.fetchone()
+        if not page:
             raise HTTPException(status_code=404, detail='Job page not found.')
     def csv_safe(value):
         if isinstance(value, str) and re.match(r'^[\s\x00-\x1f]*[=+\-@]', value):
@@ -11901,6 +12216,15 @@ async def export_job_applications_csv(page_id: int, request: Request, company_id
     def csv_stream():
         output = io.StringIO(newline='')
         writer = csv.writer(output)
+        if onboarding:
+            writer.writerow(['Name', 'Email', 'Role'])
+            with db.get_cursor() as (cursor, _conn):
+                cursor.execute("""SELECT candidate_name, normalized_email FROM job_applications
+                    WHERE page_id=%s AND company_id=%s AND status='hired' ORDER BY id""", (page_id, company_id))
+                for row in cursor.fetchall():
+                    writer.writerow([csv_safe(row['candidate_name']), csv_safe(row['normalized_email']), csv_safe(page['title'])])
+            yield output.getvalue()
+            return
         writer.writerow(['Name','Email','Phone','Location','Experience (years)','LinkedIn','Resume link','Portfolio link','Status','CV indexed','Received'])
         yield output.getvalue()
         output.seek(0); output.truncate(0)
@@ -11920,8 +12244,9 @@ async def export_job_applications_csv(page_id: int, request: Request, company_id
                 # A disconnected browser must not return an open transaction to the pool.
                 conn.rollback()
 
+    prefix = 'onboarding' if onboarding else 'job-applications'
     return StreamingResponse(csv_stream(), media_type='text/csv; charset=utf-8',
-        headers={'Content-Disposition': f'attachment; filename="job-applications-{page_id}.csv"',
+        headers={'Content-Disposition': f'attachment; filename="{prefix}-{page_id}.csv"',
                  'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff'})
 
 
@@ -11942,7 +12267,7 @@ async def list_job_applications(page_id: int, request: Request, limit: int = 100
                        (page_id, company_id))
         total = cursor.fetchone()['total']
         cursor.execute('''SELECT a.id,a.candidate_name,a.normalized_email,a.phone,a.location,a.years_experience,
-            a.linkedin_url,a.resume_url,a.portfolio_url,a.answers,a.status,a.version,a.vector_indexed,a.created_at,a.resume_upload_id,
+            a.linkedin_url,a.resume_url,a.portfolio_url,a.answers,a.answer_questions,a.status,a.version,a.vector_indexed,a.created_at,a.resume_upload_id,
             u.file_name,i.id AS interview_id,i.interview_date,i.interview_time,i.status AS interview_status
             FROM job_applications a LEFT JOIN resume_uploads u ON u.id=a.resume_upload_id
             LEFT JOIN LATERAL (
@@ -11956,7 +12281,45 @@ async def list_job_applications(page_id: int, request: Request, limit: int = 100
         rows = [dict(row) for row in cursor.fetchall()]
     for row in rows:
         row['created_at'] = row['created_at'].isoformat()
-    return {'success': True, 'applications': rows, 'total': total, 'limit': limit, 'offset': offset}
+    return {'success': True, 'applications': rows, 'total': total, 'limit': limit, 'offset': offset,
+            'booking_pilot': _booking_enabled() and user.get('user_type') in ('tenant_admin', 'super_admin')}
+
+
+def _booking_enabled():
+    return os.getenv("SMARTHR_BOOKING_PILOT") == "1"
+
+
+@app.post("/api/job-applications/{application_id}/booking-link")
+@limiter.limit("10/minute")
+def create_booking_link(application_id: int, request: Request, zone: str, company_id: Optional[int] = None,
+                        user: dict = Depends(require_auth)):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    if user.get("user_type") not in ("tenant_admin", "super_admin"):
+        raise HTTPException(403)
+    from services.booking_pilot import issue
+    company = _application_company_id(user, company_id)
+    path = issue(get_db_manager(), application_id, company, user["id"], zone)
+    return JSONResponse({"path": path}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/interview-booking", response_class=HTMLResponse)
+def booking_page(request: Request):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    return templates.TemplateResponse(request=request, name="interview_booking.html", context={},
+        headers={"Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
+
+
+@app.post("/api/public/interview-booking")
+@limiter.limit("12/minute")
+def booking_options(request: Request, payload: dict):
+    if not _booking_enabled():
+        raise HTTPException(404)
+    from services.booking_pilot import availability
+    data = availability(get_db_manager(), payload.get("token"), payload.get("slot"),
+                        code=payload.get("code"), send_code=payload.get("action") == "send_code")
+    return JSONResponse(data, headers={"Cache-Control":"no-store"})
 
 
 @app.patch('/api/job-applications/{application_id}/status')
@@ -11971,7 +12334,7 @@ async def set_job_application_status(application_id: int, request: Request, comp
     db = get_db_manager()
     with db.get_cursor() as (cursor, _conn):
         cursor.execute('''SELECT status,version,page_id FROM job_applications WHERE id=%s AND company_id=%s
-            AND status <> 'erased' FOR UPDATE''', (application_id, company_id))
+            AND status NOT IN ('erased','processing') FOR UPDATE''', (application_id, company_id))
         old = cursor.fetchone()
         if not old:
             raise HTTPException(status_code=404, detail='Application not found.')
@@ -12084,12 +12447,14 @@ async def delete_all_search_history(request: Request, user: dict = Depends(requi
     """Delete ALL search history rows for the current user."""
     try:
         db = get_db_manager()
-        company_id = (user.get("company_info") or {}).get("id")
-        deleted = db.delete_all_search_history_for_user(user['id'], company_id)
+        company_id = _get_company_id(user)
+        deleted = await asyncio.to_thread(db.delete_all_search_history_for_user, user['id'], company_id)
         return {"success": True, "deleted": deleted}
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ Error clearing search history: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to clear search history: {str(e)}")
+        logger.warning("Could not clear search history: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to clear search history") from None
 
 
 @app.delete("/api/search-history/{search_id}")
@@ -12109,10 +12474,8 @@ async def delete_search_history(request: Request, search_id: int, user: dict = D
             tenant_company_id = None
         else:
             user_id = str(user['id'])
-            tenant_company_id = (user.get('company_info') or {}).get('id')
-            if tenant_company_id is None and isinstance(user.get('company'), dict):
-                tenant_company_id = user['company'].get('company_id') or user['company'].get('id')
-        success = db.delete_search_history(search_id, user_id, company_id=tenant_company_id)
+            tenant_company_id = _get_company_id(user)
+        success = await asyncio.to_thread(db.delete_search_history, search_id, user_id, company_id=tenant_company_id)
 
         if success:
             return {"success": True, "message": "Search history deleted successfully"}
@@ -12120,8 +12483,8 @@ async def delete_search_history(request: Request, search_id: int, user: dict = D
     except HTTPException:
         raise
     except Exception as e:
-        print(f"❌ Error deleting search history: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete search history: {str(e)}")
+        logger.warning("Could not delete search history: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to delete search history") from None
 
 @app.get("/api/download-resume")
 async def download_resume(file_path: str, user: dict = Depends(require_auth)):
@@ -12681,7 +13044,8 @@ async def schedule_interview(request: Request, user: dict = Depends(require_auth
         email_template = None
         if data.get('send_invite_email'):
             if data.get('email_template_id'):
-                email_template = await asyncio.to_thread(db.get_email_template, data['email_template_id'], company_id)
+                email_template = await asyncio.to_thread(db.get_email_template, data['email_template_id'], company_id,
+                                                         allow_shared=True)
                 if not email_template:
                     raise HTTPException(status_code=404, detail="Template not found")
             else:
@@ -13025,7 +13389,7 @@ async def send_candidate_email_endpoint(request: Request,
         if not tpl_id:
             raise HTTPException(status_code=422,
                                 detail="Provide template_id, or raw_subject+raw_body")
-        tpl = await asyncio.to_thread(db.get_email_template, tpl_id, company_id)
+        tpl = await asyncio.to_thread(db.get_email_template, tpl_id, company_id, allow_shared=True)
         if not tpl:
             raise HTTPException(status_code=404, detail="Template not found")
         subj_tpl, body_tpl, kind = tpl["subject"], tpl["body"], tpl["kind"]
@@ -13237,26 +13601,35 @@ async def oauth_google_callback(request: Request,
 
 
 # ---- OAuth: Microsoft ------------------------------------------------------
+@app.get("/microsoft-setup")
 @app.get("/microsoft-approval")
 async def microsoft_approval_review():
     return FileResponse(Path(__file__).resolve().parent / "static/review/microsoft-approval.html",
                         media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/oauth/microsoft/setup")
+@limiter.limit("10/minute")
+async def microsoft_setup(request: Request, check: bool = False):
+    from services.microsoft_consent import microsoft_config, setup_details
+    details = await asyncio.to_thread(setup_details, microsoft_config(request), check)
+    return JSONResponse(details, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/oauth/microsoft/admin-consent/start")
 @limiter.limit("10/minute")
 async def microsoft_admin_consent_start(request: Request):
-    from services.calendar_service import calendar_config
-    from services.microsoft_consent import start_consent
-    return start_consent(calendar_config().get("microsoft") or {})
+    from services.microsoft_consent import microsoft_config, start_consent
+    return start_consent(microsoft_config(request))
 
 
 @app.get("/api/oauth/microsoft/start")
 @limiter.limit("20/minute")
 async def oauth_microsoft_start(request: Request,
                                 user: dict = Depends(require_auth)):
-    from services.calendar_service import calendar_config, MICROSOFT_SCOPES
-    cfg = (calendar_config().get("microsoft") or {})
+    from services.calendar_service import MICROSOFT_SCOPES
+    from services.microsoft_consent import microsoft_config
+    cfg = microsoft_config(request)
     if not (cfg.get("client_id") and cfg.get("redirect_uri")):
         raise HTTPException(status_code=503,
                             detail="Microsoft OAuth not configured. See docs/INTEGRATIONS_SETUP.md")
@@ -13290,19 +13663,18 @@ async def oauth_microsoft_callback(request: Request,
                                    state: Optional[str] = None,
                                    error: Optional[str] = None,
                                    admin_consent: Optional[str] = None):
+    from services.microsoft_consent import microsoft_config
+    cfg = microsoft_config(request)
     if admin_consent is not None or (state or "").startswith("ms-admin-"):
-        from services.calendar_service import calendar_config
         from services.microsoft_consent import finish_consent
-        return finish_consent(request, calendar_config().get("microsoft") or {})
+        return finish_consent(request, cfg)
     from services.oauth_state import validate, cookie_name, callback_response
-    from services.calendar_service import calendar_config
     try:
         user = await require_auth(request, request.cookies.get("session_token"))
     except HTTPException as exc:
         if exc.status_code == 401:
             return callback_response('microsoft', 'session_expired')
         raise
-    cfg = calendar_config().get("microsoft") or {}
     verifier = validate(request.cookies.get(cookie_name("microsoft"), ""), state,
                         "microsoft", user["id"], request.cookies.get("session_token"), cfg)
     if error:
@@ -13311,8 +13683,7 @@ async def oauth_microsoft_callback(request: Request,
         return callback_response('microsoft', 'failed')
     user_id = user["id"]
 
-    from services.calendar_service import calendar_config, MICROSOFT_SCOPES
-    cfg = (calendar_config().get("microsoft") or {})
+    from services.calendar_service import MICROSOFT_SCOPES
     tenant = cfg.get("tenant_id") or "common"
     try:
         r = await asyncio.to_thread(requests.post,

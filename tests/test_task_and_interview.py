@@ -11,6 +11,15 @@ from services import task_auth
 from services.interview_time import utc_start
 
 
+@pytest.mark.parametrize("city,expected_hour", [
+    ("Dubai", "06"), ("Muscat", "06"), ("Riyadh", "07"),
+    ("Qatar", "07"), ("Kuwait", "07"), ("Bahrain", "07"),
+])
+def test_gulf_interview_time(city, expected_hour):
+    start, _ = utc_start({"interview_date": "2027-03-10", "interview_time": "10:00", "time_zone": f"Asia/{city}"})
+    assert start == f"2027-03-10T{expected_hour}:00:00+00:00"
+
+
 def test_interview_time_respects_browser_timezone():
     start, duration = utc_start({"interview_date": "2026-11-10", "interview_time": "10:00", "time_zone": "Asia/Dubai", "duration": 45})
     assert start == "2026-11-10T06:00:00+00:00"

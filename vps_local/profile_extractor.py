@@ -13,14 +13,19 @@ import re
 from decimal import Decimal
 from typing import Any, Optional
 
+from services import gulf_search
+from services.assessment_context import employment_months
 from search_criteria import (
     KNOWN_PLACES,
+    LOCATION_COUNTRY_CITIES,
     SPOKEN_LANGUAGES,
     SearchCriteria,
     _location_match,
     _norm,
     _parse_years_string,
+    _skill_pattern,
     _extract_candidate_years,
+    _scorecard_data,
     evaluate_criteria,
     uncertain_language,
 )
@@ -71,6 +76,30 @@ COMMON_SKILLS = {
     "project management", "procurement", "inventory", "logistics",
 }
 
+_HEADER_CITIES = sorted({city for cities in LOCATION_COUNTRY_CITIES.values() for city in cities},key=len,reverse=True)
+_HEADER_CITY_RE = re.compile(r'(?<!\w)(' + '|'.join(re.escape(city) for city in _HEADER_CITIES) + r')(?!\w)',re.I)
+_HEADER_NON_ADDRESS_RE = re.compile(
+    r'\b(?:client|project|employer|company|university|college|school|relocat\w*|nationality|born|'
+    r'education|experience|engineer|developer|analyst|manager|consultant|office|holding|headquarters)\b',re.I)
+
+
+def extract_contact_city(text: str) -> str:
+    """Only a city-shaped contact-header segment, never an employer/client mention."""
+    for line in (text or '')[:800].splitlines()[:12]:
+        if re.match(r'^\W*(?:preferred\b|relocat\w*\b|professional\s+(?:summary|experience)\b|work\s+(?:history|experience)\b|employment\b|education\b|projects?\b|clients?\b|skills\b)',line,re.I):
+            break
+        if _HEADER_NON_ADDRESS_RE.search(line):
+            continue
+        for part in re.split(r'[|\u2022]',line):
+            part = re.sub(r'^[^\w]+','',part).strip()
+            part = re.sub(r'^(?:(?:current\s+)?(?:location|address|residence)\s*[:\-]\s*)','',part,flags=re.I)
+            match = _HEADER_CITY_RE.match(part)
+            if match:
+                tail = part[match.end():]
+                if not tail.strip() or re.match(r'\s*[,/;(]',tail):
+                    return _norm(match.group(1))
+    return ''
+
 
 def parse_years(value: Any) -> Optional[float]:
     """Use exactly the same experience interpretation as final filtering."""
@@ -80,7 +109,7 @@ def parse_years(value: Any) -> Optional[float]:
 def clean_location(value: Any) -> str:
     if value is None:
         return ""
-    text = str(value).strip()
+    text = gulf_search.location(str(value).strip())
     if not text:
         return ""
     lowered = text.lower()
@@ -105,6 +134,9 @@ def clean_location(value: Any) -> str:
     normed = _norm(cleaned)
     if normed in UNKNOWN_LOCATION_VALUES:
         return ""
+    # Older unbounded address matching captured job-duty fragments as places.
+    if re.search(r'^(?:ed\s+employee|ing(?:\s|$)|ventory\s+management|queries\s+related\s+to|overdue\s+accounts)\b', normed):
+        return ""
     return normed
 
 
@@ -128,8 +160,8 @@ def _dedupe_languages(items: list[str], limit: int = 20) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     languages = sorted(SPOKEN_LANGUAGES, key=len, reverse=True)
-    for item in items:
-        value = _norm(str(item))
+    for item in (term for value in items for term in gulf_search.evidence(str(value), languages=True)):
+        value = _norm(item)
         if not value or _is_uncertain_language_value(value):
             continue
         for lang in languages:
@@ -201,9 +233,12 @@ def extract_languages_from_text(text: str) -> list[str]:
 
 def extract_location_from_text(text: str) -> str:
     head = (text or "")[:5000]
+    head = re.sub(r"\b(?:preferred|desired|target|job)\s+locations?\s*[:\-][^\n;]*?(?=\bcurrent\s+location\b|[\n;]|$)", " ", head, flags=re.I)
     for pat in (
-        r"(?:current\s+)?location\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
-        r"(?:address|residence|based\s+in|located\s+in|residing\s+in)\s*[:\-]?\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\bcurrent\s+location\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\blocation\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\b(?:address|residence)\b\s*[:\-]\s*([A-Za-z][A-Za-z .,\-]{2,80})",
+        r"\b(?:based\s+in|located\s+in|residing\s+in)\b\s*[:\-]?\s*([A-Za-z][A-Za-z .,\-]{2,80})",
     ):
         m = re.search(pat, head, re.IGNORECASE)
         if m:
@@ -211,24 +246,36 @@ def extract_location_from_text(text: str) -> str:
             if loc:
                 return loc
 
+    contact = extract_contact_city(head)
+    if contact:
+        return contact
+
     lower = head.lower()
     places = sorted(KNOWN_PLACES, key=len, reverse=True)
-    for place in places:
-        if re.search(rf"\b{re.escape(place)}\b", lower):
-            return _norm(place)
+    mentions = [(match.start(), -len(place), _norm(place)) for place in places
+                if (match := re.search(rf"\b{re.escape(place)}\b", lower))]
+    if mentions:
+        return min(mentions)[2]
     return ""
 
 
 def extract_years_from_text(text: str) -> Optional[float]:
+    months = employment_months(text)
+    if months:
+        return months / 12
     lower = (text or "").lower()
     candidates: list[float] = []
-    for m in re.finditer(r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b", lower):
+    for m in re.finditer(r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b(?:\s+(\d{1,2})\s*months?\b)?", lower):
+        if re.search(r"\baged?\s*[:\-]?\s*$", lower[max(0, m.start()-30):m.start()]) or re.match(r"\s+old\b", lower[m.end():m.end()+24]):
+            continue
         start, end = max(0, m.start() - 60), min(len(lower), m.end() + 60)
         context = lower[start:end]
         if not re.search(r"experience|professional|work|career|employment|exp", context):
             continue
         try:
             val = float(m.group(1))
+            if m.group(2) and int(m.group(2)) < 12:
+                val += int(m.group(2)) / 12
         except ValueError:
             continue
         if 0 <= val <= 45:
@@ -240,19 +287,33 @@ def extract_skills_from_text(text: str) -> list[str]:
     lower = (text or "").lower()
     found = []
     for skill in COMMON_SKILLS:
-        if re.search(rf"\b{re.escape(skill)}\b", lower):
+        pattern = _skill_pattern(skill) if skill in {'node', 'react'} else rf"\b{re.escape(skill)}\b"
+        if re.search(pattern, lower):
             found.append(skill)
     return _dedupe(found)
 
 
+def _with_declared_fields(profile, text):
+    fields = gulf_search.declared_fields(text)
+    if not fields:
+        return profile
+    if fields.get("location"):
+        profile["candidate_location"] = clean_location(fields["location"])
+    if profile["candidate_years"] is None and fields.get("experience"):
+        profile["candidate_years"] = _parse_years_string(fields["experience"])
+    profile["candidate_languages"] = _dedupe_languages(profile["candidate_languages"] + fields.get("languages", []))
+    profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + fields.get("skills", []))
+    return profile
+
+
 def profile_from_text(text: str, source: str = "text") -> dict[str, Any]:
-    return {
+    return _with_declared_fields({
         "candidate_years": extract_years_from_text(text),
         "candidate_location": extract_location_from_text(text),
         "candidate_languages": extract_languages_from_text(text),
         "candidate_skills": extract_skills_from_text(text),
         "profile_source": source,
-    }
+    }, text)
 
 
 def _scorecard_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
@@ -263,8 +324,7 @@ def _scorecard_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
             return {}
     if not isinstance(gemini_analysis, dict):
         return {}
-    sc = gemini_analysis.get("hr_scorecard") or gemini_analysis.get("scorecard") or {}
-    return sc if isinstance(sc, dict) else {}
+    return _scorecard_data(gemini_analysis)
 
 
 def profile_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
@@ -299,7 +359,7 @@ def profile_from_analysis(gemini_analysis: Any) -> dict[str, Any]:
         for key in (
             "skills", "key_skills", "primary_skills", "technical_skills",
             "core_skills", "skills_matched", "matched_skills", "tools",
-            "tools_technologies", "technologies", "tech_stack",
+            "tools_technologies", "tools_and_technologies", "technologies", "tech_stack",
             "programming_languages", "frameworks", "matched_keywords",
             "keywords",
         ):
@@ -338,7 +398,7 @@ def merge_profiles(primary: dict[str, Any], fallback: dict[str, Any]) -> dict[st
     return merged
 
 
-def profile_from_row(row: dict[str, Any]) -> dict[str, Any]:
+def profile_from_row(row: dict[str, Any], required_skills: Optional[list[str]] = None) -> dict[str, Any]:
     years = row.get("candidate_years")
     if isinstance(years, Decimal):
         years = float(years)
@@ -351,9 +411,35 @@ def profile_from_row(row: dict[str, Any]) -> dict[str, Any]:
         "candidate_skills": _dedupe(list(row.get("candidate_skills") or [])),
         "profile_source": row.get("profile_source") or "",
     }
+    text = row.get("text") or row.get("extracted_text") or ""
     if not any(profile.get(k) for k in ("candidate_years", "candidate_location", "candidate_languages", "candidate_skills")):
-        profile = profile_from_text(row.get("text") or "", source="text_runtime")
-    return profile
+        profile = merge_profiles(profile, profile_from_text(text, source="text_runtime"))
+    contact_city = (extract_location_from_text(text) if re.search(r"\bcurrent\s+location\s*[:\-]", text[:5000], re.I)
+                    else extract_contact_city(text))
+    if contact_city and not _location_match(contact_city, profile['candidate_location']):
+        profile['candidate_location'] = contact_city
+    # Partial legacy indexes may contain only skills. Recover explicitly labelled
+    # fields without treating a language mentioned in a project as proficiency.
+    if profile["candidate_years"] is None or not profile["candidate_languages"]:
+        for match in re.finditer(r"^(?:total )?(experience|languages?)\s*[:\-][ \t]*([^\r\n]{1,180})",
+                                 text[:24000], re.I | re.M):
+            if match[1].lower() == "experience":
+                if profile["candidate_years"] is None and re.match(r"\d{1,2}(?:\.\d+)?\+?\s*years?\b", match[2], re.I):
+                    profile["candidate_years"] = _parse_years_string(match[2])
+            elif not profile["candidate_languages"]:
+                profile["candidate_languages"] = extract_languages_from_text(match[0])
+    # Indexed skills are a partial vocabulary, not proof that a CV lacks a skill.
+    # Supplement only explicit query terms; the full scorecard still verifies fit.
+    if text and required_skills:
+        indexed = set(profile["candidate_skills"])
+        extra = [
+            skill for skill in required_skills
+            if skill not in indexed and re.search(_skill_pattern(skill), text, re.IGNORECASE)
+        ]
+        if extra:
+            profile["candidate_skills"] = _dedupe(profile["candidate_skills"] + extra)
+    # Older partial indexes can lack Arabic fields. Recover them in memory only.
+    return _with_declared_fields(profile, text)
 
 
 def profile_to_analysis(profile: dict[str, Any]) -> dict[str, Any]:

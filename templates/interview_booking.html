@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Interview time | Efforts Solutions</title>
+  <style>
+    *{box-sizing:border-box}body{background:#f6f8fc;color:#172638;font:16px/1.5 system-ui,sans-serif;margin:0}
+    main{max-width:560px;margin:8vh auto;padding:24px}h1{font-size:26px;line-height:1.25}
+    strong{color:#1d5283}select,button,input{display:block;width:100%;font:inherit;margin:12px 0;padding:12px;border-radius:8px}
+    select,input{border:1px solid #aabaca;background:white;color:inherit}button{background:#2255cc;color:white;border:0;cursor:pointer}
+    #send{background:#e1ecff;color:#163c96}input{font-size:20px;text-align:center}
+    button:disabled{opacity:.55}[hidden]{display:none}p{overflow-wrap:anywhere}
+    header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    header button{width:auto;margin:0;background:none;color:#2255cc;font-size:15px}
+  </style>
+</head>
+<body>
+  <main>
+    <header><strong>Efforts Solutions</strong><button id="language" lang="ar">العربية</button></header>
+    <h1>Choose an interview time</h1>
+    <p id="duration">Microsoft Teams · 30 minutes</p>
+    <p id="status" role="status"></p>
+    <form id="verify" hidden>
+      <button type="button" id="send"></button>
+      <label><span></span><input id="code" dir="ltr" autocomplete="one-time-code" inputmode="numeric" maxlength="6" required pattern="[0-9٠-٩۰-۹]{6}"></label>
+      <button type="submit"></button>
+    </form>
+    <form id="slots" hidden>
+      <label><span>Interview time</span><select required></select></label>
+      <button>Confirm interview</button>
+    </form>
+  </main>
+  <script>
+    const token = location.hash.slice(1);
+    const form = document.getElementById('slots'), select = form.querySelector('select');
+    const verify = document.getElementById('verify'), send = document.getElementById('send');
+    const code = document.getElementById('code');
+    const statusLine = document.getElementById('status');
+    const language = document.getElementById('language');
+    const initial = new URLSearchParams(location.search).get('lang');
+    let arabic = initial === 'ar' || (initial !== 'en' && /^ar(-|$)/i.test(navigator.language));
+    const t = (en, ar) => arabic ? ar : en;
+    let state = /^[A-Za-z0-9_-]{43}$/.test(token) ? 'verify' : 'expired', choices = [], zone, retry = false;
+    function render() {
+      document.documentElement.lang = t('en','ar');
+      document.documentElement.dir = t('ltr','rtl');
+      language.lang = t('ar','en');
+      language.textContent = t('العربية','English');
+      document.querySelector('h1').textContent = t('Choose an interview time','اختر موعد المقابلة');
+      document.getElementById('duration').textContent = t('Microsoft Teams · 30 minutes','مايكروسوفت تيمز · ٣٠ دقيقة');
+      form.querySelector('span').textContent = t('Interview time','موعد المقابلة');
+      form.querySelector('button').textContent = t('Confirm interview','تأكيد المقابلة');
+      form.hidden = state !== 'ready';
+      verify.hidden = !['verify','sent','invalid','limited','delivery'].includes(state);
+      send.textContent = t('Email me a code','أرسل الرمز إلى بريدي');
+      verify.querySelector('span').textContent = t('6-digit code','الرمز المكوّن من ٦ أرقام');
+      verify.querySelector('[type=submit]').textContent = t('Show available times','عرض المواعيد المتاحة');
+      if (state === 'ready') {
+        const selected = select.value;
+        const city = zone === 'Asia/Dubai' ? t('Dubai','دبي') : t('Riyadh','الرياض');
+        const formatter = new Intl.DateTimeFormat(t('en-GB','ar-AE-u-ca-gregory'),{dateStyle:'medium',timeStyle:'short',timeZone:zone});
+        statusLine.textContent = (retry ? t('That time is no longer available. ', 'لم يعد هذا الموعد متاحاً. ') : '') +
+          t('All times in ' + city + ' time.', 'جميع المواعيد بتوقيت ' + city + '.');
+        select.replaceChildren(new Option(t('Select a time','اختر موعداً'), ''));
+        choices.forEach(slot => select.add(new Option(formatter.format(new Date(slot)), slot)));
+        if (choices.includes(selected)) select.value = selected;
+        return;
+      }
+      statusLine.textContent = {
+        verify:t('Verify the email address on your application to see available times.','تحقق من البريد الإلكتروني في طلبك لعرض المواعيد المتاحة.'),
+        mailing:t('Sending your code…','جارٍ إرسال الرمز…'),
+        sent:t('Check your application inbox. Your code expires in 10 minutes.','تحقق من بريدك الإلكتروني. الرمز صالح لمدة ١٠ دقائق.'),
+        invalid:t('The code is incorrect or expired. Try again or request a new code.','الرمز غير صحيح أو منتهي الصلاحية. حاول مرة أخرى أو اطلب رمزاً جديداً.'),
+        limited:t('Wait a minute before trying again. After 5 codes, ask your recruiter for a new link.','انتظر دقيقة قبل المحاولة مجدداً. بعد ٥ رموز اطلب رابطاً جديداً من مسؤول التوظيف.'),
+        delivery:t('We could not confirm delivery. Check your inbox or contact your recruiter.','تعذر تأكيد الإرسال. تحقق من بريدك الإلكتروني أو تواصل مع مسؤول التوظيف.'),
+        loading:t('Checking availability…','جارٍ التحقق من المواعيد…'),
+        empty:t('No times are available. Please contact your recruiter.','لا توجد مواعيد متاحة. يرجى التواصل مع مسؤول التوظيف.'),
+        expired:t('This link has expired or is no longer available.','انتهت صلاحية الرابط أو لم يعد متاحاً.'),
+        sending:t('Confirming your interview…','جارٍ تأكيد المقابلة…'),
+        booked:t('Interview confirmed. Check your inbox for the Teams invitation.','تم تأكيد المقابلة. تحقق من بريدك الإلكتروني للاطلاع على دعوة تيمز.'),
+        unavailable:t('Unable to check availability. Please contact your recruiter.','تعذر التحقق من المواعيد. يرجى التواصل مع مسؤول التوظيف.'),
+        pending:t('Contact your recruiter to confirm. Do not book again.','تواصل مع مسؤول التوظيف للتأكد من الموعد. يرجى عدم الحجز مرة أخرى.')
+      }[state];
+    }
+    language.onclick = () => { arabic = !arabic; render(); };
+    async function request(slot, action) {
+      const digits = code.value.replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) & 15));
+      const response = await fetch('/api/public/interview-booking', {
+        method:'POST', credentials:'omit', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({token, slot, action, code:action ? undefined : digits})
+      });
+      const data = await response.json();
+      if (!response.ok) throw Object.assign(new Error(), {status:response.status});
+      return data;
+    }
+    async function refresh() {
+      state = 'loading'; render();
+      try {
+        const data = await request();
+        choices = data.slots;
+        zone = data.zone;
+        state = choices.length ? 'ready' : 'empty';
+      } catch (error) {
+        state = failure(error, 'unavailable');
+      }
+      render();
+    }
+    function failure(error, fallback) {
+      return ({403:'invalid',404:'expired',410:'expired',429:'limited'})[error.status] || fallback;
+    }
+    render();
+    send.onclick = async () => {
+      if (verify.hidden) return;
+      state = 'mailing'; render();
+      try {
+        const data = await request(undefined, 'send_code');
+        state = data.sent ? 'sent' : 'delivery';
+        code.value = '';
+      } catch (error) {
+        state = failure(error, 'delivery');
+      }
+      render();
+      if (!verify.hidden) code.focus();
+    };
+    verify.onsubmit = event => {
+      event.preventDefault();
+      if (!verify.hidden) refresh();
+    };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (form.hidden) return;
+      state = 'sending'; render();
+      try {
+        const data = await request(select.value);
+        if (!data.booked) throw new Error('Please contact your recruiter to confirm.');
+        state = 'booked';
+        code.value = '';
+        try { history.replaceState(null,'',location.pathname); } catch (_) {}
+      } catch (error) {
+        if (error.status === 409) {
+          retry = true;
+          select.value = '';
+          return refresh();
+        }
+        state = failure(error, 'pending');
+      }
+      render();
+    };
+  </script>
+</body>
+</html>

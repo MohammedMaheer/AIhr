@@ -10,7 +10,7 @@ import main
 from database import DatabaseManager
 from services.analysis_quality import verified_scorecard
 from services.task_lease import PermanentTaskError, TaskLeaseLost, current_lease
-from services.task_queue import SearchWorker, gather_candidates
+from services.task_queue import SearchWorker, fill_candidates
 
 
 def assessment():
@@ -118,8 +118,79 @@ def test_failed_candidate_batch_does_not_leave_paid_sibling_work_running():
             await asyncio.sleep(.01)
             raise TaskLeaseLost('expired')
         with pytest.raises(TaskLeaseLost):
-            await gather_candidates([good(), bad()])
+            await fill_candidates([good, bad], lambda i, fn: fn(), limit=2, concurrency=2)
         assert cancelled.is_set()
+    asyncio.run(scenario())
+
+
+def test_refill_does_not_wait_for_straggler_or_change_tie_order():
+    async def scenario():
+        replaced = asyncio.Event()
+        started = []
+
+        async def assess(index, item):
+            started.append(index)
+            if index == 0:
+                await asyncio.wait_for(replaced.wait(), timeout=1)
+            if index == 1:
+                return None
+            if index == 2:
+                replaced.set()
+            return item
+
+        rows = await fill_candidates(['slow', 'miss', 'fast', 'extra'], assess, limit=2, concurrency=4)
+        assert rows == ['slow', 'fast']
+        assert sorted(started) == [0, 1, 2]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('concurrency', [1, 2, 4, 15])
+def test_exact_fill_assesses_only_the_required_prefix(concurrency):
+    async def scenario():
+        for mask in range(64):
+            for limit in (1, 3, 10):
+                seen = []
+                active = 0
+
+                async def assess(index, item):
+                    nonlocal active
+                    seen.append(index)
+                    active += 1
+                    assert active <= concurrency
+                    for _ in range((6-index) % 3):
+                        await asyncio.sleep(0)
+                    active -= 1
+                    return item if mask & (1 << index) else None
+
+                rows = await fill_candidates(range(6), assess, limit=limit, concurrency=concurrency)
+                expected = [i for i in range(6) if mask & (1 << i)][:limit]
+                assert rows == expected
+                stop = expected[-1] + 1 if len(expected) == limit else 6
+                assert sorted(seen) == list(range(stop))
+                assert active == 0
+    asyncio.run(scenario())
+
+
+def test_cancel_search_stops_pending_assessments_and_refills():
+    async def scenario():
+        started, stopped = set(), set()
+        ready = asyncio.Event()
+
+        async def assess(index, item):
+            started.add(index)
+            if len(started) == 2:
+                ready.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                stopped.add(index)
+
+        work = asyncio.create_task(fill_candidates(range(8), assess, limit=5, concurrency=2))
+        await asyncio.wait_for(ready.wait(), 1)
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+        assert started == stopped == {0, 1}
     asyncio.run(scenario())
 
 
@@ -185,7 +256,7 @@ def run_mock_search(*, unreadable_first=False, db_failure=False, criteria='Origi
     with patch.object(main, 'get_db_manager', return_value=database), \
          patch.object(main, '_prepare_search_input', side_effect=lambda kind, *args: {'all_keywords': ['Python']} if kind == 'keywords' else {'optimized_query': 'Python'}), \
          patch.object(main, 'get_search_client', return_value=search), \
-         patch.object(main, 'create_company_search_request', return_value={}), \
+         patch.object(main, 'create_company_search_request', return_value={}) as create_request, \
          patch.object(main, 'get_company_resources', return_value=('qa-bucket', 'qa-store')), \
          patch.object(main, '_get_storage_client') as storage, \
          patch.object(main, 'using_deepseek', return_value=True), \
@@ -195,6 +266,8 @@ def run_mock_search(*, unreadable_first=False, db_failure=False, criteria='Origi
         storage.return_value.bucket.return_value.blob.return_value.generation = 'qa-generation'
         result = asyncio.run(run())
         binary.assert_not_called()
+        assert create_request.call_args_list[0].kwargs['criteria_query'] == criteria
+        assert create_request.call_args_list[0].kwargs['query'] == 'Python'
     return result, database, llm
 
 
@@ -218,7 +291,8 @@ def test_ten_requested_candidates_are_ten_exact_matches_when_available():
     assert result['results'] == 10 and result['exact_match_shortfall'] == 0
     assert all(row['gemini_analysis']['hr_scorecard']['candidate_overview']['location'] == 'Dubai, UAE' for row in rows)
     assert all(not row['criteria_match']['misses'] for row in rows)
-    assert llm.call_count < 40
+    assert llm.call_count == 28
+    assert [row['id'] for row in rows] == [str(i) for i in range(0, 28, 3)]
 
 
 def test_shortfall_is_honest_and_never_filled_with_nonmatching_candidates():

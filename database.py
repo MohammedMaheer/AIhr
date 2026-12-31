@@ -544,8 +544,17 @@ class DatabaseManager:
         """Save all search results for a given search"""
         with (self.get_cursor() if cursor is None else nullcontext((cursor, None))) as (cursor, conn):
             for result in results:
-                # Extract data from result
-                gemini_analysis = result.get('gemini_analysis', {})
+                # Keep the original decision with this report, not in the reusable
+                # model response. Older reports have no verified requirement snapshot.
+                gemini_analysis = dict(result.get('gemini_analysis') or {})
+                gemini_analysis.pop('_search_criteria_snapshot', None)
+                decision = result.get('criteria_match')
+                if isinstance(decision, dict) and decision.get('evaluated') is True:
+                    gemini_analysis['_search_criteria_snapshot'] = {
+                        'evaluated': True,
+                        'matches': decision.get('matches') or [],
+                        'misses': decision.get('misses') or [],
+                    }
                 hr_scorecard = gemini_analysis.get('hr_scorecard') or gemini_analysis.get('analysis_json', {})
                 candidate_overview = hr_scorecard.get('candidate_overview', {})
 
@@ -667,6 +676,7 @@ class DatabaseManager:
                         JSON_BUILD_OBJECT(
                             'name', sr.candidate_name,
                             'score', sr.match_score,
+                            'name_match', sr.gemini_analysis->>'scorecard_type' = 'candidate_name_match',
                             'role', sr.position_applied
                         ) ORDER BY sr.match_score DESC
                     ) FILTER (WHERE sr.id IS NOT NULL) as top_results
@@ -733,10 +743,15 @@ class DatabaseManager:
                 JOIN search_history sh ON sh.id = sr.search_id
                 WHERE sr.search_id = %s
                 {company_filter}
-                ORDER BY sr.match_score DESC
+                ORDER BY sr.match_score DESC, sr.id ASC
             """, params)
 
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+            for row in rows:
+                analysis = row.get('gemini_analysis')
+                if isinstance(analysis, dict) and '_search_criteria_snapshot' in analysis:
+                    row['criteria_match'] = analysis.pop('_search_criteria_snapshot')
+            return rows
 
     def save_candidate_action(self, search_result_id, candidate_name, action_type,
                             action_status=True, comments=None, user_id=None, company_id=None):
@@ -1835,13 +1850,13 @@ class DatabaseManager:
             cursor.execute(sql, params)
             return cursor.fetchall()
 
-    def get_email_template(self, template_id, company_id):
+    def get_email_template(self, template_id, company_id, *, allow_shared=False):
         self.ensure_integrations_tables()
         with self.get_cursor() as (cursor, conn):
             cursor.execute("""
                 SELECT * FROM email_templates
-                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND %s IS NULL))
-            """, (template_id, company_id, company_id))
+                 WHERE id=%s AND (company_id=%s OR (company_id IS NULL AND (%s OR %s IS NULL)))
+            """, (template_id, company_id, allow_shared, company_id))
             return cursor.fetchone()
 
     def delete_email_template(self, template_id, company_id):

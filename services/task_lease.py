@@ -11,3 +11,7 @@ class TaskLeaseLost(RuntimeError):
 
 class PermanentTaskError(RuntimeError):
     """Retrying unchanged input would only repeat the same failure."""
+
+
+class SearchAssessmentUnavailable(PermanentTaskError):
+    """No verified candidate assessment survived; avoid blindly rebilling the search."""

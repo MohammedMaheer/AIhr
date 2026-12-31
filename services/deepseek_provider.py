@@ -12,7 +12,8 @@ BASE_URL = "https://api.deepseek.com"
 _client = None
 _client_key = None
 _lock = threading.Lock()
-_requests = threading.BoundedSemaphore(max(1, int(os.getenv("AI_MAX_CONCURRENT", "4"))))
+MAX_CONCURRENT = max(1, int(os.getenv("AI_MAX_CONCURRENT", "4")))
+_requests = threading.BoundedSemaphore(MAX_CONCURRENT)
 log = logging.getLogger(__name__)
 
 
@@ -37,7 +38,7 @@ def get_client():
     with _lock:
         if _client is None or _client_key != key:
             from openai import OpenAI
-            _client = OpenAI(api_key=key, base_url=BASE_URL, timeout=120.0, max_retries=0)
+            _client = OpenAI(api_key=key, base_url=BASE_URL, timeout=40.0, max_retries=0)
             _client_key = key
     return _client
 
@@ -94,7 +95,7 @@ def generate_completion(contents, config=None):
         kwargs["response_format"] = {"type": "json_object"}
         if not any("json" in m["content"].lower() for m in messages):
             messages.append({"role": "user", "content": "Respond only with a valid JSON object."})
-    if not _requests.acquire(timeout=120):
+    if not _requests.acquire(timeout=15):
         raise RuntimeError("AI capacity is busy; retry this search shortly.")
     started = time.monotonic()
     try:

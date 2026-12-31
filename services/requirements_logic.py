@@ -6,6 +6,10 @@ import re
 def compile_clause(text, normalize):
     if len(text) > 4096 or not re.search(r'\bor\b', text, re.IGNORECASE):
         return None
+    # A simple serial list ending in ", or" is one group of alternatives.
+    # Do not reinterpret mixed Boolean groups as a flat list.
+    if re.search(r",\s*or\b", text, re.I) and not re.search(r"[();&]|\b(?:and|plus)\b", text, re.I):
+        text = re.sub(r",\s*(?:or\b\s*)?", " or ", text, flags=re.I)
     names, source = {}, []
     nesting = 0
     for part in re.split(r'(\(|\)|\b(?:and/or|and|or|plus)\b|[,;&])', text, flags=re.IGNORECASE):

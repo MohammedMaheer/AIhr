@@ -8,8 +8,10 @@ import json
 import os
 import secrets
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
+
+import requests
 
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -45,6 +47,53 @@ def _config_identity(cfg: dict) -> tuple[str, str, str]:
     except (ValueError, TypeError, KeyError, AttributeError):
         raise HTTPException(status_code=503, detail="Tenant-specific Microsoft consent is not configured.")
     return tenant, client, redirect
+
+
+def microsoft_config(request: Request) -> dict:
+    """Select a registered URI, never construct a redirect from request headers."""
+    from services.calendar_service import calendar_config
+    cfg = calendar_config().get("microsoft") or {}
+    alternate = os.environ.get("MS_BACKUP_REDIRECT_URI", "").strip()
+    if not alternate:
+        return cfg
+    parsed = urlsplit(alternate)
+    if (not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or alternate != f"https://{parsed.hostname}/api/oauth/microsoft/callback"):
+        raise HTTPException(status_code=503, detail="Invalid Microsoft backup callback configuration.")
+    if request.headers.get("host", "").lower() in (parsed.hostname, parsed.hostname + ":443"):
+        return {**cfg, "redirect_uri": alternate}
+    return cfg
+
+
+def setup_details(cfg: dict, check: bool) -> dict:
+    tenant, client, redirect = _config_identity(cfg)
+    result = {"client_id": client, "redirect_uri": redirect,
+              "backup": redirect == os.getenv("MS_BACKUP_REDIRECT_URI", "").strip(),
+              "accepted": None}
+    if not check:
+        return result
+    # No cookies or credentials: a registered reply URL receives the expected
+    # sign-in challenge. Never follow the redirect or return the raw response.
+    state = secrets.token_urlsafe(32)
+    try:
+        response = requests.get(
+            f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
+            params={"client_id": client, "redirect_uri": redirect, "response_type": "code",
+                    "response_mode": "query", "scope": "https://graph.microsoft.com/User.Read",
+                    "prompt": "none", "state": state, "code_challenge": secrets.token_urlsafe(32),
+                    "code_challenge_method": "S256"},
+            allow_redirects=False, timeout=8)
+        location = response.headers.get("Location", "")
+        target = location.partition("?")[0]
+        # Microsoft's anonymous challenge can end with an empty URL fragment.
+        params = parse_qs(urlsplit(location).query)
+        if response.status_code in (200, 302):
+            result["accepted"] = (response.status_code == 302 and target == redirect
+                                  and params.get("state") == [state]
+                                  and params.get("error") == ["login_required"])
+    except requests.RequestException:
+        pass
+    return result
 
 
 def start_consent(cfg: dict) -> RedirectResponse:

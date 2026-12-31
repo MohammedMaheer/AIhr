@@ -20,7 +20,7 @@ import re
 import math
 from dataclasses import dataclass, field, asdict
 from typing import Any, Optional
-from services import requirements_logic
+from services import gulf_search, requirements_logic
 
 
 # Penalty (in score points) per missed criterion. Tuned so that missing
@@ -70,7 +70,7 @@ LOCATION_SYNONYMS = [
 # "UAE" without any city specified -- that's handled in `_location_match`.)
 LOCATION_COUNTRY_CITIES: dict[str, set[str]] = {
     "uae": {"dubai", "abu dhabi", "sharjah", "ajman", "fujairah",
-            "ras al khaimah", "umm al quwain"},
+            "ras al khaimah", "umm al quwain", "al ain"},
     "saudi arabia": {"riyadh", "jeddah", "dammam", "mecca", "medina",
                      "khobar", "tabuk", "abha"},
     "ksa": {"riyadh", "jeddah", "dammam", "mecca", "medina"},
@@ -159,8 +159,8 @@ SPOKEN_LANGUAGES = {
 
 @dataclass
 class SearchCriteria:
-    min_years: Optional[int] = None
-    max_years: Optional[int] = None
+    min_years: Optional[float] = None
+    max_years: Optional[float] = None
     required_languages: list[str] = field(default_factory=list)
     location: Optional[str] = None  # canonical lower-case form (primary)
     # Additional OR'd locations when the query lists alternatives, e.g.
@@ -173,6 +173,8 @@ class SearchCriteria:
     required_skills: list[str] = field(default_factory=list)
     language_expression: Optional[dict] = None
     skill_expression: Optional[dict] = None
+    max_years_exclusive: bool = False
+    min_years_exclusive: bool = False
 
     def is_empty(self) -> bool:
         return (self.min_years is None
@@ -200,19 +202,19 @@ class SearchCriteria:
 
 _YEARS_PATTERNS = [
     # "5+ years", "10 + yrs", "5+y", "10+yr"
-    r"(\d{1,3})\s*\+\s*(?:years?|yrs?|y)\b",
+    r"(\d{1,3}(?:\.\d+)?)\s*\+\s*(?:years?|yrs?|y)\b",
     # "5y+", "10yr+"
-    r"(\d{1,3})\s*(?:years?|yrs?|y)\s*\+",
+    r"(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\s*\+",
     # "minimum 3 years", "at least 4 yrs", "min 5 years", ">=5 years"
-    r"(?:minimum|at\s*least|min\.?|>=|more\s+than|over)\s*(\d{1,3})\s*(?:years?|yrs?|y)\b",
+    r"(?:minimum|at\s*least|min\.?|>=|more\s+than|over)\s*(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\b",
     # "3-5 years", "3 to 5 yrs" -- take the LOWER bound as the minimum
-    r"(\d{1,3})\s*(?:-|\u2013|\u2014|to)\s*\d{1,3}\s*(?:years?|yrs?|y)\b",
+    r"(\d{1,3}(?:\.\d+)?)\s*(?:-|\u2013|\u2014|to)\s*\d{1,3}(?:\.\d+)?\s*(?:years?|yrs?|y)\b",
     # "5 years of experience", "3 yrs experience"
-    r"(\d{1,3})\s*(?:years?|yrs?)\s+(?:of\s+)?experience",
+    r"(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?)\s+(?:of\s+)?experience",
     # "5 years" / "5 yrs" as a bare phrase (lower priority -- last resort)
-    r"(\d{1,3})\s*(?:years?|yrs?)\b",
+    r"(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?)\b",
     # "5 ans" (French)
-    r"(\d{1,3})\s*ans?\b",
+    r"(\d{1,3}(?:\.\d+)?)\s*ans?\b",
 ]
 
 # Phrases that imply "zero years required" (entry-level / fresher).
@@ -235,20 +237,21 @@ _LANG_PATTERNS = [
 ]
 
 
+_LOCATION_END = r"(?=[.,;()\[\]]|\s+(?:and|or|with|who|having|but|not|excluding|requiring|skills?|experience|speaks?|fluent)\b|$)"
 _LOCATION_PATTERNS = [
     # "based in X", "located in X", "living in X"
-    r"(?:based|located|residing|living|stationed|headquartered)\s+in\s+([A-Za-z][A-Za-z .\-]+?)(?=[.,;()\[\]]|\sand\s|\sor\s|$)",
+    r"\b(?:based|located|residing|living|stationed|headquartered)\s+in\s+([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # "Dubai-based", "London based" -- case-sensitive on the leading caps to
     # avoid matching "candidate must be based" / "be based" phrasing.
-    r"(?-i:\b([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2}))[- ]based\b",
+    r"(?-i:\b([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2}))[- ]based\b(?!\s+in\b)",
     # "in the UAE", "in the United States"
-    r"\bin\s+the\s+([A-Za-z][A-Za-z .\-]+?)(?=[.,;()\[\]]|\sand\s|\sor\s|$)",
+    r"\bin\s+the\s+([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # "in Dubai area/region/city"
-    r"\bin\s+([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2})\s+(?:area|region|city|preferred)",
+    r"\bin\s+(?!kuwait\s+city\b)([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+){0,2})\s+(?:area|region|city|preferred)",
     # "location: Dubai"
-    r"location\s*[:=]\s*([A-Za-z][A-Za-z .\-]+?)(?=[.,;()\[\]]|$)",
+    r"\blocation\s*[:=]\s*([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # "must be in X", "should be in X", "on-site at X"
-    r"(?:must\s+be\s+in|should\s+be\s+in|on[- ]site\s+at)\s+([A-Za-z][A-Za-z .\-]+?)(?=[.,;()\[\]]|\sand\s|\sor\s|$)",
+    r"\b(?:must\s+be\s+in|should\s+be\s+in|on[- ]site\s+at)\s+([A-Za-z][A-Za-z .\-]+?)" + _LOCATION_END,
     # Bare preposition "in X" / "from X" / "at X" where X is Title-Cased.
     # The (?-i:) inline modifier keeps the [A-Z] anchor case-sensitive even
     # though the outer search uses re.IGNORECASE.
@@ -330,12 +333,22 @@ _PLACE_RE = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(name) for name in
 
 def _skill_pattern(skill: str) -> str:
     """The same bounded token pattern is used by Python and PostgreSQL."""
-    token = re.escape(_norm(skill))
-    if _norm(skill) == '.net':
+    normalized = _norm(skill)
+    token = re.escape(normalized)
+    prefix = r'(^|[^a-z0-9_+#])'
+    suffix = r'($|[^a-z_+#])'
+    if normalized in {'node', 'node.js', 'nodejs', 'node js'}:
+        token = r'node([. ]?js)?'
+        prefix = r'(^|[^a-z0-9_+#-])'
+        suffix = r'($|[^a-z_+#.]|[.](\s|$))'
+    elif normalized in {'react', 'react.js', 'reactjs', 'react js'}:
+        token = r'react([. ]?js)?'
+        suffix = r'($|[^a-z_+#.]|[.](\s|$))'
+    elif normalized == '.net':
         token = r'(asp)?\.net'
-    elif _norm(skill) == 'sql':
+    elif normalized == 'sql':
         token = r'(sql|mysql|postgresql|sqlite|mssql|sqlserver)'
-    return r'(^|[^a-z0-9_+#])' + token + r'($|[^a-z_+#])'
+    return prefix + token + suffix
 
 
 def uncertain_language(value: str) -> bool:
@@ -373,6 +386,7 @@ def parse_search_criteria(query: str) -> SearchCriteria:
     if not query:
         return SearchCriteria()
 
+    query = gulf_search.search_text(query)
     q = query.lower()
     crit = SearchCriteria()
 
@@ -401,14 +415,14 @@ def parse_search_criteria(query: str) -> SearchCriteria:
         # sets BOTH bounds (the legacy single-min patterns would only catch
         # the lower bound, letting 11-year candidates sail past a 3-5 ask).
         _range_patterns = [
-            r"(\d{1,3})\s*(?:-|\u2013|\u2014|to)\s*(\d{1,3})\s*(?:years?|yrs?|y)\b",
-            r"between\s*(\d{1,3})\s*(?:and|to|-)\s*(\d{1,3})\s*(?:years?|yrs?|y)\b",
+            r"(\d{1,3}(?:\.\d+)?)\s*(?:-|\u2013|\u2014|to)\s*(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\b",
+            r"between\s*(\d{1,3}(?:\.\d+)?)\s*(?:and|to|-)\s*(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\b",
         ]
         for pat in _range_patterns:
             m = re.search(pat, q_for_years, re.IGNORECASE)
             if m:
                 try:
-                    lo, hi = int(m.group(1)), int(m.group(2))
+                    lo, hi = float(m.group(1)), float(m.group(2))
                     if 0 <= lo <= hi <= 60:
                         crit.min_years = lo
                         crit.max_years = hi
@@ -425,17 +439,17 @@ def parse_search_criteria(query: str) -> SearchCriteria:
             # Inclusive ceilings: "up to 5", "maximum 5", "max 5", "<= 5",
             # "no more than 5", "at most 5".
             _max_inclusive = [
-                r"(?:up\s*to|maximum|max\.?|no\s*more\s*than|<=|at\s*most)\s*(\d{1,3})\s*(?:years?|yrs?|y)\b",
+                r"(?:up\s*to|maximum|max\.?|no\s*more\s*than|<=|at\s*most)\s*(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\b",
             ]
             # Exclusive ceilings: "less than 5" / "under 5" / "fewer than 5".
             _max_exclusive = [
-                r"(?:less\s*than|fewer\s*than|under|<)\s*(\d{1,3})\s*(?:years?|yrs?|y)\b",
+                r"(?:less\s*than|fewer\s*than|under|<)\s*(\d{1,3}(?:\.\d+)?)\s*(?:years?|yrs?|y)\b",
             ]
             for pat in _max_inclusive:
                 m = re.search(pat, q_for_years, re.IGNORECASE)
                 if m:
                     try:
-                        crit.max_years = max(0, int(m.group(1)))
+                        crit.max_years = float(m.group(1))
                         q_for_years = q_for_years[:m.start()] + " " + q_for_years[m.end():]
                         break
                     except (TypeError, ValueError):
@@ -445,7 +459,8 @@ def parse_search_criteria(query: str) -> SearchCriteria:
                     m = re.search(pat, q_for_years, re.IGNORECASE)
                     if m:
                         try:
-                            crit.max_years = max(0, int(m.group(1)) - 1)
+                            crit.max_years = float(m.group(1))
+                            crit.max_years_exclusive = True
                             q_for_years = q_for_years[:m.start()] + " " + q_for_years[m.end():]
                             break
                         except (TypeError, ValueError):
@@ -456,7 +471,11 @@ def parse_search_criteria(query: str) -> SearchCriteria:
                 m = re.search(pat, q_for_years, re.IGNORECASE)
                 if m:
                     try:
-                        crit.min_years = int(m.group(1))
+                        crit.min_years = float(m.group(1))
+                        crit.min_years_exclusive = bool(re.search(
+                            r"(?:\b(?:more\s+than|over|greater\s+than)|>)\s*$",
+                            q_for_years[:m.start(1)], re.I,
+                        ))
                         break
                     except (TypeError, ValueError):
                         pass
@@ -484,12 +503,17 @@ def parse_search_criteria(query: str) -> SearchCriteria:
 
     # Location -- primary capture first.
     for pat in _LOCATION_PATTERNS:
-        m = re.search(pat, query, re.IGNORECASE)
-        if m:
+        for m in re.finditer(pat, query, re.IGNORECASE):
+            if pat == _LOCATION_PATTERNS[-1] and re.search(
+                r"\b(?:proficient|proficiency|skills?|experience|expertise|knowledge|background|fluent)\s+$",
+                query[:m.start()], re.IGNORECASE
+            ):
+                continue
             loc = _norm(m.group(1))
             loc = re.split(r'\s+(?:with|who|having|but|not|excluding|requiring|skills?|experience|speaks?|fluent)\b', loc, maxsplit=1)[0]
             # Strip trailing words that aren't part of the location
-            loc = re.sub(r"\s+(?:area|region|city|preferred|only)\s*$", "", loc)
+            if loc != "kuwait city":
+                loc = re.sub(r"\s+(?:area|region|city|preferred|only)\s*$", "", loc)
             # Reject if it just turned into a language we already captured,
             # is too long, or looks like English grammar rather than a place.
             if (loc
@@ -498,6 +522,8 @@ def parse_search_criteria(query: str) -> SearchCriteria:
                     and _looks_like_location(loc)):
                 crit.location = loc
                 break
+        if crit.location:
+            break
 
     # Special case: "Remote" treated as a location even though no preposition
     if crit.location is None and re.search(r"\bremote\b", q):
@@ -521,8 +547,9 @@ def parse_search_criteria(query: str) -> SearchCriteria:
         )
 
     # Required skills.
-    crit.required_skills = _extract_required_skills(query)
-    crit.skill_expression = _requirement_expression(_skill_chunks(query), _skill_term)
+    chunks = _skill_chunks(query)
+    crit.required_skills = _extract_required_skills(chunks)
+    crit.skill_expression = _requirement_expression(chunks, _skill_term)
 
     return crit
 
@@ -580,8 +607,16 @@ def _skill_chunks(query):
     chunks=[]
     for pattern in _SKILL_PATTERNS:
         for match in re.finditer(pattern,query,re.IGNORECASE):
-            chunks.append(re.split(r'\b(?:located|based|in\s+\w+|with\s+\d|who|that|years?|yrs?)\b',
-                                   match[1],maxsplit=1,flags=re.IGNORECASE)[0])
+            chunk = re.split(r'\b(?:located|based|in\s+\w+|with\s+\d|who|that|years?|yrs?)\b',
+                             match[1],maxsplit=1,flags=re.IGNORECASE)[0]
+            # Do not turn "AWS preferred" or "React is a plus" into a
+            # required literal. Preserve the preceding AND/OR expression.
+            chunk = re.sub(
+                r'(?:^|,|\band\b)\s*(?:and\s+)?(?:(?!(?:and|or)\b)[\w+#./-]+\s+){1,5}'
+                r'(?:preferred|optional|a\s+plus|nice[- ]to[- ]have)\s*(?=,|$)',
+                '', chunk, flags=re.I,
+            )
+            chunks.append(chunk)
     return chunks
 
 
@@ -602,14 +637,14 @@ def _requirement_expression(chunks, normalize):
     return expressions[0] if len(expressions)==1 else {'op':'all','items':expressions}
 
 
-def _extract_required_skills(query: str) -> list[str]:
+def _extract_required_skills(chunks: list[str]) -> list[str]:
     """Pull explicit hard-required skill tokens from must-have phrasings.
     Returns a deduplicated, lower-cased list. Conservative: skill chunks
     that look like English filler are dropped.
     """
     found: list[str] = []
     seen: set[str] = set()
-    for chunk in _skill_chunks(query):
+    for chunk in chunks:
         for raw in re.split(r'[,;/&()]|\band\b|\bor\b|\bplus\b',chunk,flags=re.IGNORECASE):
             tok=_skill_term(raw)
             if tok and tok not in seen:
@@ -638,7 +673,7 @@ def _parse_years_string(raw: str) -> Optional[float]:
     """
     if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
         return None
-    text = str(raw).lower().strip()
+    text = gulf_search.experience(str(raw).lower().strip())
     if not text or len(text)>4000 or uncertain_language(text):
         return None
 
@@ -752,8 +787,9 @@ def _extract_candidate_languages(analysis: dict) -> list[str]:
         if isinstance(raw, list):
             langs.extend(x for x in raw if isinstance(x, str))
         elif isinstance(raw, str):
-            langs.extend(re.split(r"[,;/]| and ", raw))
-    return [_norm(x) for x in langs if x and not uncertain_language(x)]
+            langs.extend(re.split(r"[,;/]| and ", re.sub(r"\bn/a\b", "unknown", raw, flags=re.I)))
+    return [_norm(x) for item in langs for x in gulf_search.evidence(item, languages=True)
+            if x and not uncertain_language(x)]
 
 
 def _extract_candidate_location(analysis: dict) -> str:
@@ -762,7 +798,7 @@ def _extract_candidate_location(analysis: dict) -> str:
         co = sc.get("candidate_overview")
         co = co if isinstance(co, dict) else {}
         location = co.get('location')
-        return _norm(location) if isinstance(location, str) else ''
+        return _norm(gulf_search.location(location)) if isinstance(location, str) else ''
     return ""
 
 
@@ -792,7 +828,7 @@ def _extract_candidate_skills(analysis: dict) -> list[str]:
             items = [x for x in val if isinstance(x, str)]
         elif isinstance(val, str):
             items = re.split(r"[,;/]|\s+and\s+", val)
-        for item in items:
+        for item in (term for value in items for term in gulf_search.evidence(value)):
             t = _norm(item)
             if t and t not in seen:
                 seen.add(t)
@@ -893,34 +929,36 @@ def evaluate_criteria(analysis: dict, criteria: SearchCriteria) -> dict:
         out["evaluated"] = False
         return out
 
-    if criteria.min_years is not None:
+    if criteria.min_years is not None or criteria.max_years is not None:
         cy = _extract_candidate_years(analysis)
+    if criteria.min_years is not None:
+        floor = f"{'>' if criteria.min_years_exclusive else '>='} {criteria.min_years:g}"
         if cy is None:
             out["misses"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years}",
+                "required": floor,
                 "candidate": "unknown",
                 "penalty": PENALTY_PER_MISS,
             })
-        elif cy + 0.001 < criteria.min_years:
+        elif (cy <= criteria.min_years if criteria.min_years_exclusive else cy + 0.001 < criteria.min_years):
             gap = max(0.0, criteria.min_years - cy)
             yp = min(PENALTY_YEARS_MAX, int(round(gap * PENALTY_YEARS_PER_YEAR)))
             yp = max(yp, PENALTY_PER_MISS // 2)  # floor so 0.5y gap still stings
             out["misses"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years}",
+                "required": floor,
                 "candidate": f"{cy:g}",
                 "penalty": yp,
             })
         else:
             out["matches"].append({
                 "criterion": "experience_years",
-                "required": f">= {criteria.min_years}",
+                "required": floor,
                 "candidate": f"{cy:g}",
             })
 
     if criteria.max_years is not None:
-        cy = _extract_candidate_years(analysis)
+        ceiling = f"{'<' if criteria.max_years_exclusive else '<='} {criteria.max_years:g}"
         if cy is None:
             # Don't penalise twice for unknown years if min already did.
             already_noted = any(
@@ -929,18 +967,18 @@ def evaluate_criteria(analysis: dict, criteria: SearchCriteria) -> dict:
             if not already_noted:
                 out["misses"].append({
                     "criterion": "experience_years",
-                    "required": f"<= {criteria.max_years}",
+                    "required": ceiling,
                     "candidate": "unknown",
                     "penalty": PENALTY_PER_MISS,
                 })
-        elif cy - 0.001 > criteria.max_years:
+        elif (cy >= criteria.max_years if criteria.max_years_exclusive else cy - 0.001 > criteria.max_years):
             gap = cy - criteria.max_years
             yp = min(PENALTY_OVER_YEARS_MAX,
                      int(round(gap * PENALTY_OVER_YEARS_PER_YEAR)))
             yp = max(yp, PENALTY_PER_MISS)  # floor: over-experience is a hard mismatch
             miss = {
                 "criterion": "experience_years",
-                "required": f"<= {criteria.max_years}",
+                "required": ceiling,
                 "candidate": f"{cy:g}",
                 "penalty": yp,
             }
@@ -954,7 +992,7 @@ def evaluate_criteria(analysis: dict, criteria: SearchCriteria) -> dict:
         else:
             out["matches"].append({
                 "criterion": "experience_years",
-                "required": f"<= {criteria.max_years}",
+                "required": ceiling,
                 "candidate": f"{cy:g}",
             })
 

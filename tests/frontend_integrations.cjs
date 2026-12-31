@@ -32,6 +32,7 @@ async function run() {
     const ms=d.querySelector('[data-provider="microsoft"]');
     assert.equal(notice.textContent,'');
     assert(ms.querySelector('[data-account-state]').textContent.includes('Reconnect required'));
+    assert.equal(ms.dataset.status,'attention');
     assert.equal(ms.querySelectorAll('img').length,0);
     assert.equal(ms.querySelector('[data-connect]').disabled,false);
     assert.equal(d.querySelector('[data-provider="google"] [data-connect]').disabled,true);
@@ -55,7 +56,20 @@ async function run() {
     failRead=true;
     d.querySelector('[data-refresh-connections]').click();await flush();
     assert(notice.textContent.includes('unavailable'));
+    assert.equal(ms.dataset.status,undefined);
+    assert.equal(ms.querySelector('[data-account-state]').textContent,'Status unavailable');
+    assert.equal(d.querySelector('[data-smtp-state]').textContent,'Status unavailable');
     assert([...d.querySelectorAll('[data-connect],[data-disconnect]')].every(x=>x.disabled));
+    failRead=false;
+    d.querySelector('[data-refresh-connections]').click();await flush();
+    assert.equal(ms.dataset.status,'attention');
+    assert.equal(ms.querySelector('[data-disconnect]').disabled,false);
+    w.eval(source.slice(source.indexOf('function loadUserInfo()'),source.indexOf('// Load company information')));
+    for(const [user_type,hidden] of [['recruiter',true],['tenant_admin',false],['super_admin',false]]){
+        w.currentUser={user_type};
+        w.loadUserInfo();
+        assert.equal(d.getElementById('user-management-section').hidden,hidden);
+    }
     dom.window.close();
 
     const dialogDom=new JSDOM('<div id="app-shell"><button id="opener">Open</button></div><div id="dialog"><button id="first">Close</button><label>Name<input id="name"></label><button id="last">Save</button></div>',{url:'https://qa.invalid',runScripts:'outside-only'});
@@ -84,7 +98,7 @@ async function run() {
     }
     sw.showNotification=(...args)=>events.push(args);sw.closeInterviewModal=()=>{};
     sw.fetch=async(url,options)=>{requests.push({url,options});return{ok:true,json:async()=>({success:true,meeting:{success:false,error:'Link unavailable'},email:{success:false,error:'Email skipped'}})}};
-    sw.eval(source.slice(source.indexOf('async function saveInterviewSchedule('),source.indexOf('// =============================================================================\n// GLOBAL HANDLER SAFETY NET')));
+    sw.eval(source.slice(source.indexOf('async function saveInterviewSchedule('),source.indexOf('// =============================================================================\n// GLOBAL HANDLER DIAGNOSTIC')));
     await sw.saveInterviewSchedule({preventDefault(){},target:sd.getElementById('f')},'Synthetic Candidate','fictional@example.invalid');
     assert.equal(requests.length,1);
     assert.equal(requests[0].url,'/api/schedule-interview');
@@ -106,7 +120,7 @@ async function run() {
         w.loadUpcomingEvents=async()=>{throw new Error('Synthetic refresh failure after confirmation');};
         w.console.error=()=>{};
         const start=kind==='general'?'async function submitGeneralScheduleForm(':'async function saveInterviewSchedule(';
-        const end=kind==='general'?'function showInterviewScheduleModal(':'// =============================================================================\n// GLOBAL HANDLER SAFETY NET';
+        const end=kind==='general'?'function showInterviewScheduleModal(':'// =============================================================================\n// GLOBAL HANDLER DIAGNOSTIC';
         w.eval(source.slice(source.indexOf(start),source.indexOf(end)));
         let requests=0,resolve;
         w.fetch=()=>{requests++;return new Promise(done=>{resolve=done;});};

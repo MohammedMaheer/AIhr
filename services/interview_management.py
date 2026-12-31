@@ -58,6 +58,9 @@ def change(db, interview_id, user_id, company_id, action, data):
                 if not target.get('time_zone'):raise ValueError('Choose the interview time zone')
             except ValueError as exc:raise HTTPException(422,str(exc)) from None
             target.update(start_iso=start,duration=duration)
+            # Record the actual patch intent so an uncertain write can be reconciled.
+            target['keep_subject'] = target['position'] == row.get('position')
+            target['keep_location'] = target['location'] == (row.get('location') or '')
         else:target={'status':'cancelled'}
         operation={'operation_id':secrets.token_urlsafe(24),'interview_id':interview_id,'actor_id':user_id,
                    'action':action,'old_data':serial(row),'target_data':serial(target)}
@@ -106,7 +109,7 @@ def reconcile(db,interview_id,user_id,company_id):
     if not result.get('success'):return result
     current=result['snapshot']
     matches=current.get('cancelled') if operation['action']=='cancel' else all(
-        current.get(key)==value for key,value in calendar_changes.target_snapshot(operation['target_data']).items())
+        current.get(key)==value for key,value in calendar_changes.target_snapshot(operation['target_data'],before).items())
     if matches:return _finish(db,operation)
     if all(current.get(key)==before.get(key) for key in ('start','end','subject','location','cancelled')):
         with db.get_cursor() as (cursor,_):

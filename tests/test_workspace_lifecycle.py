@@ -130,6 +130,27 @@ def test_super_admin_can_manage_only_own_active_workspace_application_bookings(r
         assert cur.fetchone()['company_id']==1
 
 
+def test_legacy_self_booking_can_move_without_changing_type_or_calendar_details(records,monkeypatch):
+    client,db,record_id,_=records
+    linked(db,record_id)
+    with db.get_cursor() as (cur,_):
+        cur.execute("UPDATE scheduled_interviews SET interview_type='Video Interview',job_application_id=123")
+    old=read(client,record_id)
+    assert old['interview_type']=='video'
+    call=MagicMock(return_value={'success':True})
+    monkeypatch.setattr(calendar_changes,'change_event',call)
+    body=edit_payload(old,interview_type=old['interview_type'],position=old['position'],
+                      location=old['location'],confirm_calendar_change=True)
+    assert client.put(f'/api/interviews/{record_id}',json=body).status_code==200
+    target=call.call_args.args[2]
+    assert target['keep_location'] and target['keep_subject']
+    updated=read(client,record_id)
+    assert updated['interview_type']=='video' and updated['interview_time']=='11:30:00'
+    assert updated['meeting_event_id']==old['meeting_event_id']
+    assert client.put(f'/api/interviews/{record_id}',json=body).status_code==409
+    call.assert_called_once()
+
+
 def test_calendar_cancellation_is_confirmed_once_and_retains_history(records,monkeypatch):
     client,db,record_id,_actor=records;linked(db,record_id)
     call=MagicMock(return_value={'success':True});monkeypatch.setattr(calendar_changes,'change_event',call)

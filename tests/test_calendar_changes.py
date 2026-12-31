@@ -38,6 +38,21 @@ def test_update_preserves_meeting_body_attendees_and_private_notes(provider,prov
 
 
 @pytest.mark.parametrize('provider_name',['teams','meet'])
+def test_time_only_patch_preserves_provider_title_location_and_online_meeting(provider,provider_name):
+    db,event,response,get,patch,delete,row,target=provider
+    row['meeting_provider']=provider_name
+    event['location']={'displayName':'Teams'} if provider_name=='teams' else 'Meet'
+    target.update(keep_subject=True,keep_location=True)
+    before=MagicMock()
+    assert calendar.change_event(row,'edit',target,7,db,before)['success']
+    assert set(patch.call_args.kwargs['json'])=={'start','end'}
+    snapshot=before.call_args.args[0]
+    expected=calendar.target_snapshot(target,snapshot)
+    assert expected['location']==snapshot['location'] and expected['subject']=='Synthetic'
+    assert expected['end']=='2030-01-03T06:45:00+00:00'
+
+
+@pytest.mark.parametrize('provider_name',['teams','meet'])
 def test_calendar_cancellation_uses_existing_event_and_notifies_guests(provider,provider_name):
     db,event,response,get,patch,delete,row,target=provider;row['meeting_provider']=provider_name
     assert calendar.change_event(row,'cancel',target,7,db,MagicMock())['success']

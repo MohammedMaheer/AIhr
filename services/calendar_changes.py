@@ -65,11 +65,12 @@ def inspect_event(row, user_id, db, *, expected_account=None):
         return {'success':False,'error':'The calendar could not be checked. No change was sent.'}
 
 
-def target_snapshot(target):
+def target_snapshot(target, before=None):
     start=datetime.fromisoformat(target['start_iso'])
+    previous = before or {}
     return {'start':iso(target['start_iso']),'end':(start+timedelta(minutes=int(target['duration']))).astimezone(timezone.utc).isoformat(),
-            'subject':f"Interview: {target['candidate_name']} - {target.get('position') or 'Role'}",
-            'location':target.get('location') or '', 'cancelled':False}
+            'subject':previous.get('subject') if target.get('keep_subject') else f"Interview: {target['candidate_name']} - {target.get('position') or 'Role'}",
+            'location':previous.get('location') if target.get('keep_location') else target.get('location') or '', 'cancelled':False}
 
 
 def change_event(row, action, target, user_id, db, before_mutation):
@@ -87,11 +88,15 @@ def change_event(row, action, target, user_id, db, before_mutation):
         if action=='cancel':
             response=requests.delete(inspected['url'],headers=headers,params=params,timeout=20,allow_redirects=False)
         else:
-            desired=target_snapshot(target)
-            body=({'subject':desired['subject'],'start':{'dateTime':desired['start'],'timeZone':'UTC'},
-                   'end':{'dateTime':desired['end'],'timeZone':'UTC'},'location':{'displayName':target.get('location') or ''}}
-                  if provider=='microsoft' else {'summary':desired['subject'],'start':{'dateTime':desired['start']},
-                   'end':{'dateTime':desired['end']},'location':target.get('location') or ''})
+            desired=target_snapshot(target,snapshot)
+            body={key:{'dateTime':desired[key]} for key in ('start','end')}
+            if provider=='microsoft':
+                for value in body.values():
+                    value['timeZone']='UTC'
+            if not target.get('keep_subject'):
+                body['subject' if provider=='microsoft' else 'summary']=desired['subject']
+            if not target.get('keep_location'):
+                body['location']={'displayName':desired['location']} if provider=='microsoft' else desired['location']
             # Leave attendee lists, private notes and online-meeting bodies untouched.
             response=requests.patch(inspected['url'],headers=headers,params=params,json=body,timeout=20,allow_redirects=False)
         if 200<=response.status_code<300:return {'success':True}

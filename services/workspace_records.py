@@ -120,7 +120,11 @@ def get_interview(db, interview_id, user_id, company_id):
         cursor.execute('''SELECT action,state,created_at,completed_at FROM interview_operations
             WHERE interview_id=%s ORDER BY created_at DESC LIMIT 20''',(interview_id,))
         history=[dict(item) for item in cursor.fetchall()]
-        return {**row,'version':interview_version(row),'pending_change':dict(pending) if pending else None,'history':history}
+        # Older self-bookings stored a display label, not the editor's option value.
+        version = interview_version(row)
+        if row.get('interview_type') == 'Video Interview':
+            row['interview_type'] = 'video'
+        return {**row,'version':version,'pending_change':dict(pending) if pending else None,'history':history}
 
 
 def list_interviews(db,user_id,company_id,page=1,page_size=25,status='all'):

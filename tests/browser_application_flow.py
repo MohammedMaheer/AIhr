@@ -31,6 +31,7 @@ REAL_QUOTA_CHECK = main._check_resume_upload_limit
 def test_browser_application_upload_review_and_interview(job_app_flow, monkeypatch, tmp_path):
     flow = job_app_flow
     from services import booking_pilot
+    from services import calendar_changes, workspace_records
     from datetime import datetime, timedelta, timezone
     monkeypatch.setenv('SMARTHR_BOOKING_PILOT','1')
     monkeypatch.setattr(booking_pilot, '_account', lambda *args: ('fictional-calendar', 'fixture'))
@@ -44,7 +45,16 @@ def test_browser_application_upload_review_and_interview(job_app_flow, monkeypat
     monkeypatch.setattr(booking_pilot, '_send_via_graph', deliver)
     monkeypatch.setattr(booking_pilot.calendar_service, '_create_teams_meeting', lambda *args,**kw: {
         'success':True, 'event_id':'fixture-id', 'join_url':'https://example.invalid/fixture'})
+    changes=[]
+    def change(row,action,target,*args):
+        assert row['meeting_event_id']=='fixture-id'
+        if action=='edit':
+            assert target['keep_subject'] and target['keep_location'] and target['interview_type']=='video'
+        changes.append(action)
+        return {'success':True}
+    monkeypatch.setattr(calendar_changes,'change_event',change)
     with flow.db.get_cursor() as (cursor, _):
+        cursor.execute(workspace_records.SCHEMA_SQL)
         cursor.execute((Path(__file__).resolve().parents[1]/'deploy/vps/migrations/20261229_booking_pilot.sql').read_text())
         cursor.execute('''ALTER TABLE tenant_companies ADD COLUMN subscription_plan TEXT DEFAULT 'basic',
             ADD COLUMN max_users INTEGER DEFAULT 10, ADD COLUMN max_resumes INTEGER DEFAULT 1000;
@@ -92,6 +102,7 @@ def test_browser_application_upload_review_and_interview(job_app_flow, monkeypat
                                 cwd=script.parents[1], capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, result.stdout + result.stderr
         print(result.stdout)
+        assert changes==['edit','cancel','edit','cancel']
         with flow.db.get_cursor() as (cursor, _):
             cursor.execute('SELECT count(*) AS count FROM job_applications WHERE status=%s', ('shortlisted',))
             assert cursor.fetchone()['count'] == 3

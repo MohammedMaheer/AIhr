@@ -136,6 +136,28 @@ assert(new URL(base).hostname==='127.0.0.1','This test must never target product
     await booking.getByText(/expired or is no longer available/).waitFor();
     const result=await(await page.request.get(base+'/api/job-application-pages/'+job.id+'/applications')).json();
     assert.equal(result.applications[0].interview_status,'scheduled');
+    const interviewId=result.applications[0].interview_id;
+    const manager=page.locator('[data-interview-manager]');
+    const field=name=>manager.locator('[name="'+name+'"]');
+    await page.evaluate(id=>window.InterviewManager.open(id),interviewId);
+    assert.equal(await field('interview_type').inputValue(),'video');
+    assert.equal(await field('time_zone').inputValue(),'Asia/Riyadh');
+    await field('interview_time').fill('15:30');
+    await field('confirm_calendar_change').check();
+    const changed=page.waitForResponse(r=>r.url().endsWith('/api/interviews/'+interviewId)&&r.request().method()==='PUT');
+    await manager.locator('[data-save]').click();
+    const edited=await changed;
+    assert.equal(edited.status(),200,await edited.text());
+    await manager.waitFor({state:'detached'});
+    await page.evaluate(id=>window.InterviewManager.open(id),interviewId);
+    assert.equal(await field('interview_time').inputValue(),'15:30');
+    assert.equal(await field('interview_type').inputValue(),'video');
+    await manager.locator('[data-cancel]').click();
+    await manager.locator('[data-confirm-cancel]').click();
+    await manager.waitFor({state:'detached'});
+    const after=(await(await page.request.get(base+'/api/interviews/'+interviewId)).json()).interview;
+    assert.equal(after.status,'cancelled');
+    assert.deepEqual(after.history.map(h=>h.action),['cancel','edit']);
     await booking.close();await publicPage.close();await page.close();
     continue;
   }

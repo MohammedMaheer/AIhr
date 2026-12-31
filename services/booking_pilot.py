@@ -233,7 +233,7 @@ def availability(db, token, selected=None, *, code=None, send_code=False):
             raise pending
         interview = db.schedule_interview(dict(candidate_name=row["candidate_name"],
             candidate_email=row["normalized_email"], position=row["title"], job_application_id=row["application_id"],
-            company_id=company, created_by=owner, interview_type="Video Interview", duration=30,
+            company_id=company, created_by=owner, interview_type="video", duration=30,
             interview_date=local.date(), interview_time=local.strftime("%H:%M"), time_zone=zone,
             interviewer=user["email"], notes="", meeting_provider="teams", calendar_account_id=account,
             meeting_event_id=event["event_id"], meeting_join_url=event["join_url"], location=event["join_url"]))
